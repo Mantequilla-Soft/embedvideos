@@ -24,6 +24,7 @@ import { registerGatedVideo, isGateConfigured, verifyGatedManifestEncrypted, par
 import { clientIpFrom, ipHashes } from './utils/ipHash';
 import { parseReportedVersion, buildRegistrationVersionUpdate, buildHeartbeatVersionUpdate } from './utils/encoderVersion';
 import { getUploadLimiter, normalizeOwner, verifyReplacementTarget } from './utils/uploadLimits';
+import { ownerProofOk } from './ownerProof';
 
 dotenv.config();
 
@@ -1847,6 +1848,7 @@ app.post('/video/:permlink/thumbnail', requireApiKey, async (req: Request, res: 
     if (!video) {
       return res.status(404).json({ error: 'Video not found' });
     }
+    if (!(await ownerProofOk(req, res, 'thumbnail', video.owner, permlink))) return;
     
     // Update thumbnail URL
     await database.updateVideoStatus(permlink, video.status, {
@@ -2179,6 +2181,9 @@ app.post('/video/:permlink/replaces', requireApiKey, async (req: Request, res: R
     if (incoming.owner !== target.owner) {
       return res.status(403).json({ error: 'Both videos must belong to the same owner' });
     }
+    // The owner's own word for it: who uploaded the replacement is whatever the
+    // upload named, so that alone proves nothing.
+    if (!(await ownerProofOk(req, res, 'replaces', target.owner, replaces))) return;
 
     await database.updateVideoStatus(permlink, incoming.status, {
       replacesPermlink: replaces,
@@ -2221,6 +2226,7 @@ app.post('/video/:permlink/hive', requireApiKey, async (req: Request, res: Respo
     if (!video) {
       return res.status(404).json({ error: 'Video not found' });
     }
+    if (!(await ownerProofOk(req, res, 'hive', video.owner, permlink))) return;
 
     // An asset belongs to exactly ONE Hive post, so only bind while the slot is
     // still empty. Pasting the same play.3speak.tv/embed URL into a SECOND post
