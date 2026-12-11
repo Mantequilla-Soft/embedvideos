@@ -6,7 +6,8 @@ import { startTusd } from './utils/tusd';
 import { validateUploadAuth } from './utils/uploadAuth';
 import busboy from 'busboy';
 import path from 'path';
-import { unlinkSync, statfsSync, createWriteStream, promises as fsp } from 'fs';
+import { unlinkSync, statfsSync, createWriteStream, promises as fsp, lstatSync, realpathSync } from 'fs';
+import type { AddressInfo } from 'net';
 import { randomBytes } from 'crypto';
 import { Database, Encoder, JobStatus, VideoMetadata } from './database/mongodb';
 import { generateVideoId } from './utils/videoId';
@@ -843,7 +844,12 @@ function tusdReject(status: number, body: Record<string, unknown>, headers: Reco
   };
 }
 
-app.post('/tusd-hooks', express.json({ limit: '1mb' }), async (req: Request, res: Response) => {
+// tusd's hooks are served by their own app on a loopback-only listener (see
+// start()), never by the public app, so nothing that reaches the public port
+// through a proxy can call them.
+const hookApp = express();
+hookApp.disable('x-powered-by');
+hookApp.post('/tusd-hooks', express.json({ limit: '1mb' }), async (req: Request, res: Response) => {
   try {
     await handleTusdHook(req, res);
   } catch (err) {
@@ -858,9 +864,47 @@ app.post('/tusd-hooks', express.json({ limit: '1mb' }), async (req: Request, res
   }
 });
 
+/**
+ * The finished upload's file, only when it is a regular file directly inside
+ * the upload folder (tusd's file store keeps each upload as <dir>/<id>), and,
+ * when tusd names the upload, the file carries that name. Anything else
+ * (another folder, a symlink, `..`) is refused: post-finish reads, pins and
+ * deletes this file.
+ */
+export function uploadFilePath(raw: unknown, id?: unknown): string | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const root = realpathSync(path.resolve(config.uploadDir));
+    const resolved = path.resolve(raw);
+    if (path.dirname(resolved) !== root && path.dirname(resolved) !== path.resolve(config.uploadDir)) return null;
+    if (id !== undefined && id !== null && id !== '' && path.basename(resolved) !== String(id)) return null;
+    let st;
+    try {
+      st = lstatSync(resolved);
+    } catch (err: any) {
+      // Already gone (tusd or a retry removed it): nothing outside the folder
+      // can be read through a missing name inside it, and the job still runs.
+      if (err?.code === 'ENOENT') return resolved;
+      return null;
+    }
+    if (!st.isFile()) return null;
+    if (path.dirname(realpathSync(resolved)) !== root) return null;
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
+// Headers a proxy adds. tusd calls the hooks directly and sends none of them,
+// so a hook request carrying one came through nginx or Cloudflare.
+const PROXY_HEADERS = ['x-forwarded-for', 'x-real-ip', 'cf-connecting-ip', 'forwarded', 'via'];
+
 async function handleTusdHook(req: Request, res: Response) {
   const remoteAddr = req.socket.remoteAddress;
   if (remoteAddr !== '127.0.0.1' && remoteAddr !== '::1' && remoteAddr !== '::ffff:127.0.0.1') {
+    return res.status(403).json({});
+  }
+  if (PROXY_HEADERS.some((h) => req.headers[h] !== undefined)) {
     return res.status(403).json({});
   }
 
@@ -983,7 +1027,11 @@ async function handleTusdHook(req: Request, res: Response) {
     res.json({});
 
     if (!Upload?.IsPartial) {
-      const filePath = Upload?.Storage?.Path;
+      const filePath = uploadFilePath(Upload?.Storage?.Path, Upload?.ID);
+      if (!filePath) {
+        console.warn('post-finish: refused a file path outside the upload folder');
+        return;
+      }
       const meta = Upload?.MetaData || {};
       setImmediate(() => {
         processUploadAsync(filePath, meta, Upload?.Size || null, database, config)
@@ -1739,6 +1787,19 @@ app.post('/video/:permlink/encode', async (req: Request, res: Response) => {
 });
 
 // Get video metadata endpoint
+// This route needs no key, so it answers only what anybody may see: not the
+// guest list of a gated video, not the uploader's IP hashes, not where the
+// source file sits (its CID is the unencrypted original of a gated video).
+const PRIVATE_VIDEO_FIELDS = [
+  'allowlist', 'input_cid', 'ipfs_pin_endpoint', 'uploader_ip_hash', 'uploader_net_hash',
+  'local_filename', 'temp_path', 'warmup_reviewed_by',
+];
+export function publicVideo(video: Record<string, any>): Record<string, any> {
+  const out = { ...video };
+  for (const f of PRIVATE_VIDEO_FIELDS) delete out[f];
+  return out;
+}
+
 app.get('/video/:permlink', async (req: Request, res: Response) => {
   try {
     const { permlink } = req.params;
@@ -1748,7 +1809,7 @@ app.get('/video/:permlink', async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Video not found' });
     }
     
-    res.json(video);
+    res.json(publicVideo(video));
   } catch (error) {
     console.error('Error fetching video:', error);
     res.status(500).json({ error: 'Internal server error' });
@@ -2807,8 +2868,13 @@ async function start() {
     const server = app.listen(config.port, () => {
       console.log(`Server running on port ${config.port}`);
       console.log(`TUS endpoint: http://localhost:${config.port}/uploads`);
-      // Start tusd after Express is listening so the hook endpoint is ready
-      tusdProcess = startTusd(config, config.port);
+      // The hooks get their own listener on loopback, on a port the system
+      // picks; tusd starts once it listens, pointed at that port.
+      const hookServer = hookApp.listen(0, '127.0.0.1', () => {
+        const hookPort = (hookServer.address() as AddressInfo).port;
+        console.log(`tusd hooks on 127.0.0.1:${hookPort}`);
+        tusdProcess = startTusd(config, hookPort);
+      });
     });
 
     server.requestTimeout = 30 * 60 * 1000;
@@ -2845,4 +2911,4 @@ if (require.main === module) {
   start();
 }
 
-export { app, database, config, chunkSessions, start };
+export { app, hookApp, database, config, chunkSessions, start };

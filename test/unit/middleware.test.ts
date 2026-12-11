@@ -96,7 +96,8 @@ describe('requireApiKey middleware', () => {
 });
 
 describe('requireAdminAuth middleware', () => {
-  const mw = createAdminAuthMiddleware({ adminPassword: 'pw' } as any);
+  const PW = 'a-long-admin-password';
+  const mw = createAdminAuthMiddleware({ adminPassword: PW } as any);
 
   it('401s with no password', () => {
     const res = mockRes();
@@ -118,24 +119,24 @@ describe('requireAdminAuth middleware', () => {
 
   it('accepts X-Admin-Password', () => {
     const next = vi.fn();
-    mw({ headers: { 'x-admin-password': 'pw' } } as any, mockRes(), next);
+    mw({ headers: { 'x-admin-password': PW } } as any, mockRes(), next);
     expect(next).toHaveBeenCalledOnce();
   });
 
   it('accepts Authorization: Bearer', () => {
     const next = vi.fn();
-    mw({ headers: { authorization: 'Bearer pw' } } as any, mockRes(), next);
+    mw({ headers: { authorization: `Bearer ${PW}` } } as any, mockRes(), next);
     expect(next).toHaveBeenCalledOnce();
   });
 
   it('never logs the password, right or wrong', () => {
     const spies = (['log', 'warn', 'error', 'info', 'debug'] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => {}));
     try {
-      mw({ headers: { 'x-admin-password': 'pw' }, method: 'GET', originalUrl: '/admin/x' } as any, mockRes(), vi.fn());
-      mw({ headers: { 'x-admin-password': 'pw-typo' }, method: 'GET', originalUrl: '/admin/x' } as any, mockRes(), vi.fn());
+      mw({ headers: { 'x-admin-password': PW }, method: 'GET', originalUrl: '/admin/x' } as any, mockRes(), vi.fn());
+      mw({ headers: { 'x-admin-password': `${PW}-typo` }, method: 'GET', originalUrl: '/admin/x' } as any, mockRes(), vi.fn());
       mw({ headers: {} } as any, mockRes(), vi.fn());
       const logged = spies.flatMap((s) => s.mock.calls.flat().map(String)).join('\n');
-      expect(logged).not.toContain('pw');
+      expect(logged).not.toContain(PW);
     } finally {
       spies.forEach((s) => s.mockRestore());
     }
@@ -146,6 +147,19 @@ describe('requireAdminAuth middleware', () => {
     const next = vi.fn();
     mw({ headers: { 'x-admin-password': 'wrong', authorization: 'Bearer pw' } } as any, res, next);
     expect(res.status).toHaveBeenCalledWith(403);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the sample placeholder', 'change-me-in-production'],
+    ['no password', ''],
+    ['a short password', 'short'],
+  ])('answers 503 and lets nobody in with %s', (_label, configured) => {
+    const off = createAdminAuthMiddleware({ adminPassword: configured } as any);
+    const res = mockRes();
+    const next = vi.fn();
+    off({ headers: { 'x-admin-password': configured } } as any, res, next);
+    expect(res.status).toHaveBeenCalledWith(503);
     expect(next).not.toHaveBeenCalled();
   });
 });

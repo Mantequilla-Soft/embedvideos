@@ -26,6 +26,12 @@ export async function api() {
   return request(app);
 }
 
+/** tusd's hook app (served on its own loopback listener in production). */
+export async function hooks() {
+  const { mod } = await loadApp();
+  return request(mod.hookApp);
+}
+
 /** Creates an active API key and returns its value. */
 export async function makeApiKey(database: Database, overrides: Record<string, unknown> = {}): Promise<string> {
   const key = `sk_test_${Math.random().toString(36).slice(2)}`;
