@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
-import { existsSync, writeFileSync } from 'fs';
+import { existsSync, writeFileSync, mkdtempSync, symlinkSync } from 'fs';
 import path from 'path';
 import http from 'http';
 import os from 'os';
@@ -15,7 +15,7 @@ vi.mock('../../src/utils/ipfs', () => ({
 }));
 
 import * as ipfs from '../../src/utils/ipfs';
-import { api, loadApp, makeApiKey } from '../helpers/app';
+import { api, hooks, loadApp, makeApiKey } from '../helpers/app';
 import { makeToken, uid, insertVideo, insertUser, waitFor } from './fixtures';
 
 const pinFile = vi.mocked(ipfs.pinFile);
@@ -49,7 +49,7 @@ function preCreate(opts: {
   size?: number | null;
   partial?: boolean;
 }) {
-  return api().then((r) =>
+  return hooks().then((r) =>
     r.post('/tusd-hooks').send({
       Type: 'pre-create',
       Event: {
@@ -61,7 +61,7 @@ function preCreate(opts: {
 }
 
 function postFinish(upload: Record<string, unknown>) {
-  return api().then((r) => r.post('/tusd-hooks').send({ Type: 'post-finish', Event: { Upload: upload } }));
+  return hooks().then((r) => r.post('/tusd-hooks').send({ Type: 'post-finish', Event: { Upload: upload } }));
 }
 
 function tempFile(name = uid('f')): string {
@@ -72,7 +72,8 @@ function tempFile(name = uid('f')): string {
 
 describe('POST /tusd-hooks guard', () => {
   it('refuses callers that are not on loopback', async () => {
-    const { app } = await loadApp();
+    const { mod } = await loadApp();
+    const app = mod.hookApp;
     const addr = Object.values(os.networkInterfaces())
       .flat()
       .find((i) => i && i.family === 'IPv4' && !i.internal && /^(10\.|172\.|192\.168\.)/.test(i.address))?.address;
@@ -95,8 +96,20 @@ describe('POST /tusd-hooks guard', () => {
     }
   });
 
+  it('is not served by the public app at all', async () => {
+    const res = await (await api()).post('/tusd-hooks').send({ Type: 'pre-create', Event: {} });
+    expect(res.status).toBe(404);
+  });
+
+  it('refuses a request that came through a proxy', async () => {
+    for (const header of ['X-Forwarded-For', 'X-Real-IP', 'CF-Connecting-IP', 'Forwarded', 'Via']) {
+      const res = await (await hooks()).post('/tusd-hooks').set(header, '203.0.113.7').send({ Type: 'post-receive', Event: {} });
+      expect(res.status, header).toBe(403);
+    }
+  });
+
   it('answers unknown hook types with an empty object', async () => {
-    const res = await (await api()).post('/tusd-hooks').send({ Type: 'post-receive', Event: {} });
+    const res = await (await hooks()).post('/tusd-hooks').send({ Type: 'post-receive', Event: {} });
     expect(res.status).toBe(200);
     expect(res.body).toEqual({});
   });
@@ -346,7 +359,7 @@ describe('pre-create', () => {
 
 describe('pre-finish', () => {
   it('acknowledges whole and partial uploads', async () => {
-    const r = await api();
+    const r = await hooks();
     const whole = await r.post('/tusd-hooks').send({
       Type: 'pre-finish',
       Event: { Upload: { ID: 'abc', IsPartial: false, MetaData: { permlink: 'x', owner: 'y' } } },
@@ -440,5 +453,46 @@ describe('post-finish', () => {
     await postFinish({ Size: 5, Storage: { Path: tempFile() }, MetaData: { permlink: v.permlink, owner: 'alice' } });
     expect(await waitFor(() => database.getJob('alice', v.permlink))).toBeTruthy();
     spy.mockRestore();
+  });
+});
+
+describe('post-finish file path', () => {
+  const outside = () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'embed-outside-'));
+    const p = path.join(dir, 'secret');
+    writeFileSync(p, 'not an upload');
+    return p;
+  };
+
+  it.each([
+    ['a file in another folder', () => outside()],
+    ['a path climbing out with ..', () => path.join(process.env.UPLOAD_DIR!, '..', path.basename(outside()))],
+    ['a symlink inside the upload folder', () => {
+      const link = path.join(process.env.UPLOAD_DIR!, uid('link'));
+      symlinkSync(outside(), link);
+      return link;
+    }],
+  ])('pins nothing for %s', async (_label, makePath) => {
+    const v = await insertVideo(database, { owner: 'alice' });
+    const res = await postFinish({ Size: 10, Storage: { Path: makePath() }, MetaData: { permlink: v.permlink, owner: 'alice' } });
+    expect(res.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(pinFile).not.toHaveBeenCalled();
+    expect(await database.getJob('alice', v.permlink)).toBeFalsy();
+  });
+
+  it('pins nothing when the file is not the upload tusd names', async () => {
+    const v = await insertVideo(database, { owner: 'alice' });
+    await postFinish({ ID: 'another-upload', Size: 10, Storage: { Path: tempFile() }, MetaData: { permlink: v.permlink, owner: 'alice' } });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(pinFile).not.toHaveBeenCalled();
+  });
+
+  it('still takes the upload tusd names, in the upload folder', async () => {
+    const v = await insertVideo(database, { owner: 'alice' });
+    const name = uid('up');
+    await postFinish({ ID: name, Size: 10, Storage: { Path: tempFile(name) }, MetaData: { permlink: v.permlink, owner: 'alice' } });
+    await waitFor(() => (pinFile.mock.calls.length ? true : null));
+    expect(pinFile).toHaveBeenCalledOnce();
   });
 });

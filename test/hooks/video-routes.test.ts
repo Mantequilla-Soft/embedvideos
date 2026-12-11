@@ -224,6 +224,19 @@ describe('POST /video/:permlink/encode', () => {
 });
 
 describe('GET /video/:permlink', () => {
+  it('leaves out the guest list, IP hashes and where the source file sits', async () => {
+    const v = await insertVideo(database, {
+      owner: 'alice', gated: true, allowlist: ['bob'], input_cid: 'QmSource', ipfs_pin_endpoint: 'http://ipfs',
+      uploader_ip_hash: 'h1', uploader_net_hash: 'h2', manifest_cid: 'QmManifest', status: 'published',
+    } as any);
+    const res = await (await api()).get(`/video/${v.permlink}`);
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ owner: 'alice', status: 'published', manifest_cid: 'QmManifest' });
+    for (const f of ['allowlist', 'input_cid', 'ipfs_pin_endpoint', 'uploader_ip_hash', 'uploader_net_hash']) {
+      expect(res.body, f).not.toHaveProperty(f);
+    }
+  });
+
   it('returns the row or 404', async () => {
     const v = await insertVideo(database, { status: 'published', manifest_cid: 'QmM' });
     const res = await (await api()).get(`/video/${v.permlink}`);
