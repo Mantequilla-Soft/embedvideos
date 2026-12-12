@@ -65,6 +65,20 @@ describe('POST /webhook auth', () => {
     expect((await hook({ owner: v.owner, permlink: 'nojob', status: 'complete' }, { 'X-API-Key': 'wrong' })).status).toBe(401);
   });
 
+  it('owner and permlink must be plain strings: a query object never reaches a lookup or an update', async () => {
+    const mine = await insertVideo(database, { status: 'processing' });
+    await insertJob(database, mine.owner, mine.permlink, { callbackToken: 'cb-mine' });
+    const other = await insertVideo(database, { owner: mine.owner, status: 'processing' });
+    const sneaky = { owner: mine.owner, permlink: { $ne: 'x' }, status: 'complete', manifest_cid: 'QmEvil' };
+    expect((await hook(sneaky, { 'X-API-Key': 'cb-mine' })).status).toBe(401);
+    expect((await hook(sneaky)).status).toBe(400);
+    expect((await hook({ owner: mine.owner, permlink: mine.permlink, status: 'complete', manifest_cid: { $gt: '' } })).status).toBe(400);
+    expect((await (await api()).post('/webhook/progress').set({ 'X-API-Key': 'cb-mine' }).send({ owner: mine.owner, permlink: { $ne: 'x' }, progress: 50 })).status).toBe(400);
+    for (const v of [mine, other]) {
+      expect(await database.getVideo(v.permlink)).toMatchObject({ status: 'processing' });
+    }
+  });
+
   it('accepts a community encoder\'s per-job callback token, and only that one', async () => {
     const v = await insertVideo(database, { status: 'processing' });
     await insertJob(database, v.owner, v.permlink, { callbackToken: 'cb-secret' });
