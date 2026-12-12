@@ -1268,14 +1268,18 @@ app.get('/health', (req: Request, res: Response) => {
 });
 
 // Webhook endpoint for encoder callbacks
+// An encoder names its job by owner and permlink: plain strings, never a query
+// object, so a lookup or update can only ever touch that one job and video.
+const isName = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 256;
+
 app.post('/webhook', async (req: Request, res: Response) => {
   try {
     // Verify webhook API key — accept global key (managed) or per-job token (community)
     const apiKey = req.headers['x-api-key'] as string | undefined;
     if (apiKey !== config.webhookApiKey) {
       // Check per-job callback token
-      const { owner: o, permlink: p } = req.body;
-      if (!o || !p || !apiKey) {
+      const { owner: o, permlink: p } = req.body ?? {};
+      if (!isName(o) || !isName(p) || !apiKey) {
         console.warn('Webhook received with invalid API key');
         return res.status(401).json({ error: 'Unauthorized' });
       }
@@ -1299,6 +1303,13 @@ app.post('/webhook', async (req: Request, res: Response) => {
       error: encoderError,
       timestamp,
     } = req.body;
+
+    if (!isName(owner) || !isName(permlink)) {
+      return res.status(400).json({ error: 'owner and permlink (strings) are required' });
+    }
+    if (manifest_cid != null && typeof manifest_cid !== 'string') {
+      return res.status(400).json({ error: 'manifest_cid must be a string' });
+    }
 
     console.log(`Webhook received: ${owner}/${permlink} - Status: ${status}`);
 
@@ -1450,9 +1461,9 @@ app.post('/webhook', async (req: Request, res: Response) => {
 app.post('/webhook/progress', async (req: Request, res: Response) => {
   try {
     const apiKey = req.headers['x-api-key'] as string | undefined;
-    const { owner, permlink, progress, stage } = req.body;
+    const { owner, permlink, progress, stage } = req.body ?? {};
 
-    if (!owner || !permlink || typeof progress !== 'number') {
+    if (!isName(owner) || !isName(permlink) || typeof progress !== 'number') {
       return res.status(400).json({ error: 'owner, permlink, and progress (number) are required' });
     }
 
