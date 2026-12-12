@@ -301,6 +301,26 @@ describe('POST /video/:permlink/replaces', () => {
     return (await api()).post(`/video/${permlink}/replaces`).set(KEY).send(body as any);
   }
 
+  it("the website's key needs the owner's proof once replacements are enforced", async () => {
+    const SITE = { 'X-API-Key': await makeApiKey(database, { app_name: '3speak' }) };
+    const original = await insertVideo(database, { owner: 'olga', status: 'published', manifest_cid: 'QmOrig' });
+    const carrier = await insertVideo(database, { owner: 'olga', status: 'processing' });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    process.env.OWNER_PROOF_ENFORCE = 'replaces';
+    try {
+      const res = await (await api()).post(`/video/${carrier.permlink}/replaces`).set(SITE).send({ replaces: original.permlink });
+      expect(res.status).toBe(403);
+      expect(res.body).toMatchObject({ code: 'owner_proof_required' });
+      expect((await database.getVideo(carrier.permlink)).replacesPermlink).toBeUndefined();
+    } finally {
+      delete process.env.OWNER_PROOF_ENFORCE;
+      warn.mockRestore();
+    }
+    // Not enforced (the default): logged, and the replacement registers as before.
+    const logged = await (await api()).post(`/video/${carrier.permlink}/replaces`).set(SITE).send({ replaces: original.permlink });
+    expect(logged.status).toBe(200);
+  });
+
   it('validates the request', async () => {
     const mine = await insertVideo(database, { owner: 'olga' });
     const theirs = await insertVideo(database, { owner: 'pete' });
