@@ -297,6 +297,27 @@ describe('publish limit for other apps', () => {
     expect(await auth({ 'x-api-key': [key] }, { owner: who, short: 'true' })).toMatchObject({ ok: true });
   });
 
+  it("the website's key: an upload's owner proof (tus metadata) is logged, and required once uploads are enforced", async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    process.env.OWNER_PROOF_ENFORCE = 'upload';
+    try {
+      expect(await auth({ 'x-api-key': [speakKey] }, { owner: owner() })).toMatchObject({ ok: false, status: 403, body: { code: 'owner_proof_required' } });
+      expect(await auth({ 'x-api-key': [speakKey] }, { owner: owner(), owner_proof: `${'ab'.repeat(65)}:${Date.now()}` })).toMatchObject({ ok: false, status: 403 });
+      // A part of a concatenated upload is checked with the final one.
+      expect(await auth({ 'x-api-key': [speakKey] }, { owner: owner() }, true)).not.toMatchObject({ status: 403 });
+      // Another app's key, and a token (checked when minted), are not asked.
+      expect(await auth({ 'x-api-key': [key] }, { owner: owner(), short: 'true' })).not.toMatchObject({ status: 403 });
+      const t = mintToken(config.uploadTokenSecret, { owner: owner(), app: '3speak', issuedByKey: '3speak' });
+      expect(await auth(bearer(t.token))).not.toMatchObject({ status: 403 });
+      delete process.env.OWNER_PROOF_ENFORCE;
+      expect(await auth({ 'x-api-key': [speakKey] }, { owner: owner() })).not.toMatchObject({ status: 403 });
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/\[owner-proof\] upload on @.+\/new with no proof \(logged\)/));
+    } finally {
+      delete process.env.OWNER_PROOF_ENFORCE;
+      warn.mockRestore();
+    }
+  });
+
   it('identifies the app by the key, never by frontend_app', async () => {
     const who = owner();
     refuse(who);

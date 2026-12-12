@@ -24,7 +24,7 @@ import { registerGatedVideo, isGateConfigured, verifyGatedManifestEncrypted, par
 import { clientIpFrom, ipHashes } from './utils/ipHash';
 import { parseReportedVersion, buildRegistrationVersionUpdate, buildHeartbeatVersionUpdate } from './utils/encoderVersion';
 import { getUploadLimiter, normalizeOwner, verifyReplacementTarget } from './utils/uploadLimits';
-import { ownerProofOk } from './ownerProof';
+import { ownerProofOk, UPLOAD_PERMLINK } from './ownerProof';
 
 dotenv.config();
 
@@ -153,6 +153,8 @@ app.post('/uploads/token', requireApiKey, async (req: Request, res: Response) =>
     // One spelling per account (see normalizeOwner): the token, the row and the
     // daily count all use it.
     const owner = normalizeOwner(rawOwner);
+    // A key that ships in a web page must show the owner asked (src/ownerProof.ts).
+    if (!(await ownerProofOk(req, res, 'upload', owner, UPLOAD_PERMLINK))) return;
 
     // 🔐 Gated (paid) uploads are a 3Speak Pro capability. This is the ONLY
     // place the gated flag can be granted, because it is the only place with a
@@ -395,7 +397,7 @@ app.post('/upload/simple', (req: Request, res: Response) => {
   const authMetadata = () => {
     const metadata: Record<string, string> = { filename: fields.filename || '' };
     // token claims override owner/short/permlink; these are only fallbacks.
-    for (const k of ['owner', 'short', 'permlink', 'frontend_app', 'duration', 'replaces'] as const) {
+    for (const k of ['owner', 'short', 'permlink', 'frontend_app', 'duration', 'replaces', 'owner_proof'] as const) {
       if (fields[k]) metadata[k] = fields[k];
     }
     return metadata;
@@ -632,7 +634,7 @@ app.post('/upload/chunk/create', async (req: Request, res: Response) => {
   if (req.headers.origin) synthHeaders['origin'] = [String(req.headers.origin)];
 
   const metadata: Record<string, string> = { filename: fields.filename || '' };
-  for (const k of ['owner', 'short', 'permlink', 'frontend_app', 'duration', 'replaces'] as const) {
+  for (const k of ['owner', 'short', 'permlink', 'frontend_app', 'duration', 'replaces', 'owner_proof'] as const) {
     if (fields[k]) metadata[k] = fields[k];
   }
 

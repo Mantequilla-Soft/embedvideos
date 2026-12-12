@@ -7,6 +7,7 @@ import { createHash } from 'crypto';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import {
   hivePublicKeyBytes, recoverSigner, proveVideoOwner, ownerProofOk, videoOwnerMessage, clearOwnerProofKeyCache,
+  ownerProofAllows, proofFromMetadata, UPLOAD_PERMLINK,
 } from '../../src/ownerProof';
 
 // Made by @hiveio/dhive (what the website signs with), from the seed
@@ -141,5 +142,33 @@ describe('ownerProofOk', () => {
     process.env.OWNER_PROOF_ENFORCE = 'replaces';
     process.env.OWNER_PROOF_MODE = 'off';
     expect((await call('3speak', {})).ok).toBe(true);
+  });
+});
+
+describe('uploads', () => {
+  const U = { action: 'upload' as const, owner: 'alice', permlink: UPLOAD_PERMLINK };
+
+  it('tus metadata carries the proof as <signature>:<timestamp>', () => {
+    const p = proof(U);
+    expect(proofFromMetadata(`${p.signature}:${p.timestamp}`)).toEqual(p);
+    for (const bad of [undefined, '', 'abc', `${p.signature}`, `${p.signature}:soon`, `zz${p.signature.slice(2)}:${p.timestamp}`]) {
+      expect(proofFromMetadata(bad)).toBeNull();
+    }
+  });
+
+  it("an upload's proof holds for a long upload (6 h), other actions' for 10 minutes", async () => {
+    expect(await proveVideoOwner(proof(U, Date.now() - 5 * 3600_000), U)).toBe(true);
+    expect(await proveVideoOwner(proof(U, Date.now() - 7 * 3600_000), U)).toBe(false);
+    expect(await proveVideoOwner(proof(F, Date.now() - 30 * 60_000), F)).toBe(false);
+  });
+
+  it('ownerProofAllows: only the website key is asked; refused only when enforced', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(await ownerProofAllows('hivesuite', 'upload', 'alice', UPLOAD_PERMLINK, null)).toBe(true);
+    expect(await ownerProofAllows('3speak', 'upload', 'alice', UPLOAD_PERMLINK, null)).toBe(true);
+    process.env.OWNER_PROOF_ENFORCE = 'upload';
+    expect(await ownerProofAllows('3speak', 'upload', 'alice', UPLOAD_PERMLINK, null)).toBe(false);
+    expect(await ownerProofAllows('3speak', 'upload', 'Alice', UPLOAD_PERMLINK, proof(U))).toBe(true);
+    expect(await ownerProofAllows('3speak', 'upload', 'bob', UPLOAD_PERMLINK, proof(U))).toBe(false);
   });
 });

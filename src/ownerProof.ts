@@ -1,7 +1,10 @@
 /**
  * The owner's proof for a change to one of their own videos: the Hive post link
  * (POST /video/:permlink/hive), the thumbnail (POST /video/:permlink/thumbnail) and
- * a media replacement (POST /video/:permlink/replaces).
+ * a media replacement (POST /video/:permlink/replaces); and for an upload in an
+ * owner's name (action "upload", permlink "new": POST /uploads/token, and an
+ * upload made with the key itself, whose tus metadata carries it as
+ * `owner_proof: "<signature>:<timestamp>"`).
  *
  * A key that ships in a web page (OWNER_PROOF_APPS, by the key's app_name; default
  * "3speak") says nothing about who is asking. That site asks its own API for this
@@ -23,9 +26,16 @@ import { createHash } from 'crypto';
 import type { Request, Response } from 'express';
 import { secp256k1 } from '@noble/curves/secp256k1';
 
-export type OwnerAction = 'hive' | 'thumbnail' | 'replaces';
+export type OwnerAction = 'hive' | 'thumbnail' | 'replaces' | 'upload';
+
+/** The permlink an upload's proof names: the video has none yet. */
+export const UPLOAD_PERMLINK = 'new';
 
 const MAX_AGE_MS = 10 * 60 * 1000;
+// An upload's proof is checked again when the last byte arrives (chunked and
+// multipart uploads), so it holds for a long upload. It only lets that owner's
+// uploads in.
+const UPLOAD_MAX_AGE_MS = 6 * 3600 * 1000;
 const MAX_FUTURE_MS = 60 * 1000;
 const OWNER_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 const PERMLINK_RE = /^[A-Za-z0-9._-]{1,255}$/;
@@ -122,7 +132,7 @@ export async function proveVideoOwner(
   const { signature, timestamp } = proof as { signature?: unknown; timestamp?: unknown };
   const ts = Number(timestamp);
   if (typeof signature !== 'string' || !Number.isSafeInteger(ts)) return false;
-  if (now - ts > MAX_AGE_MS || ts - now > MAX_FUTURE_MS) return false;
+  if (now - ts > (f.action === 'upload' ? UPLOAD_MAX_AGE_MS : MAX_AGE_MS) || ts - now > MAX_FUTURE_MS) return false;
   const signer = recoverSigner(signature, videoOwnerMessage({ ...f, timestamp: ts }));
   if (!signer) return false;
   for (const account of signers()) {
@@ -131,9 +141,38 @@ export async function proveVideoOwner(
   return false;
 }
 
+/** tus metadata `owner_proof` ("<signature>:<timestamp>") as a proof, or null. */
+export function proofFromMetadata(value: unknown): { signature: string; timestamp: number } | null {
+  const m = typeof value === 'string' ? /^([0-9a-fA-F]{130}):(\d{10,16})$/.exec(value.trim()) : null;
+  return m ? { signature: m[1], timestamp: Number(m[2]) } : null;
+}
+
 /**
- * Checks the proof for a change `owner` makes to `permlink`. True to go on; false
- * when it has already answered (403). Only keys of OWNER_PROOF_APPS are asked.
+ * May a request made with the key of app `appName` change (or upload) `owner`'s
+ * `permlink`? Only keys of OWNER_PROOF_APPS are asked for `proof`. False only
+ * when the action is enforced and the proof does not hold; otherwise logged.
+ */
+export async function ownerProofAllows(
+  appName: unknown,
+  action: OwnerAction,
+  owner: string,
+  permlink: string,
+  proof: unknown,
+): Promise<boolean> {
+  if (proofOff()) return true;
+  const app = String(appName || '').toLowerCase();
+  if (!proofApps().includes(app)) return true;
+  const o = String(owner || '').toLowerCase();
+  if (await proveVideoOwner(proof, { action, owner: o, permlink })) return true;
+  const enforce = enforced().includes(action);
+  const why = proof ? 'an invalid' : 'no';
+  console.warn(`[owner-proof] ${action} on @${o.slice(0, 32)}/${String(permlink).slice(0, 64)} with ${why} proof (${enforce ? 'refused' : 'logged'})`);
+  return !enforce;
+}
+
+/**
+ * Checks the body's proof for a change `owner` makes to `permlink`. True to go
+ * on; false when it has already answered (403).
  */
 export async function ownerProofOk(
   req: Request,
@@ -142,15 +181,7 @@ export async function ownerProofOk(
   owner: string,
   permlink: string,
 ): Promise<boolean> {
-  if (proofOff()) return true;
-  const app = String((req as any).apiKey?.app_name || '').toLowerCase();
-  if (!proofApps().includes(app)) return true;
-  const o = String(owner || '').toLowerCase();
-  if (await proveVideoOwner(req.body?.ownerProof, { action, owner: o, permlink })) return true;
-  const enforce = enforced().includes(action);
-  const why = req.body?.ownerProof ? 'an invalid' : 'no';
-  console.warn(`[owner-proof] ${action} on @${o.slice(0, 32)}/${String(permlink).slice(0, 64)} with ${why} proof (${enforce ? 'refused' : 'logged'})`);
-  if (!enforce) return true;
+  if (await ownerProofAllows((req as any).apiKey?.app_name, action, owner, permlink, req.body?.ownerProof)) return true;
   res.status(403).json({ error: 'Owner proof required', code: 'owner_proof_required' });
   return false;
 }

@@ -80,6 +80,23 @@ describe('POST /uploads/token', () => {
     expect((await token({ owner: ' @ ' })).status).toBe(422);
   });
 
+  it("the website's key: the owner's upload proof is logged, and required once uploads are enforced", async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect((await token({ owner: owner() }, speakKey)).status).toBe(201);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/\[owner-proof\] upload on @.+\/new with no proof \(logged\)/));
+      process.env.OWNER_PROOF_ENFORCE = 'upload';
+      const refused = await token({ owner: owner() }, speakKey);
+      expect(refused.status).toBe(403);
+      expect(refused.body).toMatchObject({ code: 'owner_proof_required' });
+      // Another app's key is not asked for one.
+      expect((await token({ owner: owner() }, key)).status).toBe(201);
+    } finally {
+      delete process.env.OWNER_PROOF_ENFORCE;
+      warn.mockRestore();
+    }
+  });
+
   it('issues a signed token bound to a fresh permlink', async () => {
     const who = owner();
     const before = Math.floor(Date.now() / 1000);

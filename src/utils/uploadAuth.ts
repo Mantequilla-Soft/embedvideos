@@ -3,6 +3,7 @@ import { Config } from '../config/config';
 import { verifyUploadToken, UploadTokenClaims } from './uploadToken';
 import { generateVideoId } from './videoId';
 import { getUploadLimiter, normalizeOwner, STREAM_VOD_APP, UploadLimiter, verifyReplacementTarget } from './uploadLimits';
+import { ownerProofAllows, proofFromMetadata, UPLOAD_PERMLINK } from '../ownerProof';
 
 export interface AuthSuccess {
   ok: true;
@@ -138,6 +139,13 @@ export async function validateUploadAuth(
   // the job is created, and an API-key caller must not be able to leave uploads
   // parked with no encode.
   const deferEncode = tokenClaims?.deferEncode === true;
+  // A key that ships in a web page must show the owner asked for this upload:
+  // tus metadata `owner_proof` (src/ownerProof.ts). A token was checked when it
+  // was minted. Parts of a concatenated upload are checked with the final one.
+  if (xApiKey && !isPartial
+    && !(await ownerProofAllows(keyApp, 'upload', owner, UPLOAD_PERMLINK, proofFromMetadata(metadata?.owner_proof)))) {
+    return { ok: false, status: 403, error: 'Owner proof required', body: { error: 'Owner proof required', code: 'owner_proof_required' } };
+  }
   const originalFilename = metadata?.filename || null;
   const duration = metadata?.duration ? parseFloat(metadata.duration) : null;
   const size = uploadSize || null;
