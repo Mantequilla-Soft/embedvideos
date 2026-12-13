@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
-import { api, loadApp } from '../helpers/app';
+import { api, loadApp, ADMIN } from '../helpers/app';
 import { makeDid, toDagJws, type TestDid } from './didKey';
 import { makeVideo, makeJob } from './fixtures';
 
@@ -28,6 +28,17 @@ async function register(id: TestDid, nodeInfo: Record<string, unknown> = {}) {
   const res = await (await api()).post('/api/v0/gateway/updateNode').send({ jws: id.sign({ node_info: { name: 'my node', ...nodeInfo } }) });
   expect(res.status).toBe(200);
   return res.body.encoder;
+}
+/** What an admin does to let a newly registered node take jobs. */
+async function approve(name: string) {
+  const res = await (await api()).patch(`/admin/encoders/${encodeURIComponent(name)}`).set(ADMIN).send({ enabled: true });
+  expect(res.status).toBe(200);
+}
+/** A registered node an admin has enabled. */
+async function registerApproved(id: TestDid, nodeInfo: Record<string, unknown> = {}) {
+  const enc = await register(id, nodeInfo);
+  await approve(enc.name);
+  return enc;
 }
 const poll = async (id: TestDid) => (await api()).post('/api/v0/gateway/myJob').send({ jws: id.sign({ ts: Date.now() }) });
 const beat = async (id: TestDid, payload: Record<string, unknown> = {}) =>
@@ -61,12 +72,14 @@ describe('POST /api/v0/gateway/updateNode', () => {
   it('registers a community encoder from a node_info payload', async () => {
     const id = makeDid();
     const enc = await register(id, { cryptoAccounts: { hive: 'operator1' }, peer_id: 'peer-1', commit_hash: '2.0.0', encoder_commit: SHA, behind_by: 4 });
-    expect(enc).toEqual({ name: `community-${id.did.slice(-12)}`, did: id.did, tier: 'lite', access: 'community', enabled: true });
+    // A new node starts disabled until an admin enables it.
+    expect(enc).toEqual({ name: `community-${id.did.slice(-12)}`, did: id.did, tier: 'lite', access: 'community', enabled: false, pendingApproval: true });
 
     const stored = await ctx.database.getEncoderByDid(id.did);
     expect(stored).toMatchObject({
       displayName: 'my node', hiveAccount: 'operator1', peerId: 'peer-1', commitHash: '2.0.0',
       encoderCommit: SHA, behindBy: 4, banned: false, maxFileSize: null, url: '', apiKey: '',
+      enabled: false, pendingApproval: true,
     });
     expect(stored!.versionReportedAt).toBeInstanceOf(Date);
     expect(stored!.lastSeenAt).toBeInstanceOf(Date);
@@ -109,9 +122,33 @@ describe('POST /api/v0/gateway/updateNode', () => {
     expect(stored).toMatchObject({ tier: 'lite', access: 'community', name: `community-${id.did.slice(-12)}`, displayName: 'managed-gpu' });
   });
 
+  it('a re-registration keeps an approved node enabled', async () => {
+    const id = makeDid();
+    const enc = await registerApproved(id);
+    const again = await register(id, { name: 'renamed' });
+    expect(again).toMatchObject({ enabled: true, pendingApproval: false });
+    expect(await ctx.database.getEncoderByDid(id.did)).toMatchObject({ enabled: true, pendingApproval: false, name: enc.name });
+  });
+
+  it('a node registered before approvals existed keeps working as it was', async () => {
+    const id = makeDid();
+    const name = `community-${id.did.slice(-12)}`;
+    await ctx.database.createEncoder({
+      name, did: id.did, url: '', apiKey: '', enabled: true, access: 'community', tier: 'lite', banned: false,
+      createdAt: new Date(), updatedAt: new Date(),
+    } as any);
+    const again = await register(id);
+    expect(again).toMatchObject({ name, enabled: true, pendingApproval: false });
+    expect(await ctx.database.getEncoderByDid(id.did)).not.toHaveProperty('pendingApproval');
+    const v = await makeVideo(ctx.database);
+    await col('embed-jobs').deleteMany({});
+    await makeJob(ctx.database, { owner: v.owner, permlink: v.permlink });
+    expect((await poll(id)).body.job.permlink).toBe(v.permlink);
+  });
+
   it('a re-registration does not lift an admin ban or disable', async () => {
     const id = makeDid();
-    const enc = await register(id);
+    const enc = await registerApproved(id);
     await ctx.database.updateEncoder(enc.name, { banned: true, enabled: false });
     const again = await register(id, { enabled: true, banned: false } as any);
     expect(again.enabled).toBe(false);
@@ -136,12 +173,41 @@ describe('POST /api/v0/gateway/myJob', () => {
     expect(res.status).toBe(404);
   });
 
+  it('gives a newly registered node no job until an admin enables it', async () => {
+    const video = await makeVideo(ctx.database);
+    await makeJob(ctx.database, { owner: video.owner, permlink: video.permlink });
+    const id = makeDid();
+    const enc = await register(id);
+
+    const waiting = await poll(id);
+    expect(waiting.status).toBe(403);
+    expect(waiting.body).toEqual({ error: 'Encoder is awaiting approval by an administrator', code: 'pending_approval' });
+    expect((await ctx.database.getJob(video.owner, video.permlink))!.status).toBe('pending');
+    // Still reported alive meanwhile.
+    expect((await beat(id)).status).toBe(200);
+
+    await approve(enc.name);
+    expect(await ctx.database.getEncoderByDid(id.did)).toMatchObject({ enabled: true, pendingApproval: false });
+    const res = await poll(id);
+    expect(res.status).toBe(200);
+    expect(res.body.job.permlink).toBe(video.permlink);
+  });
+
+  it('a pending node that gets banned is answered as banned', async () => {
+    const id = makeDid();
+    const enc = await register(id);
+    await ctx.database.updateEncoder(enc.name, { banned: true });
+    const res = await poll(id);
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual({ error: 'Encoder is disabled or banned' });
+  });
+
   it('403s for a disabled or banned encoder, without claiming', async () => {
     const video = await makeVideo(ctx.database);
     await makeJob(ctx.database, { owner: video.owner, permlink: video.permlink });
     for (const flag of [{ enabled: false }, { banned: true }]) {
       const id = makeDid();
-      const enc = await register(id);
+      const enc = await registerApproved(id);
       await ctx.database.updateEncoder(enc.name, flag);
       const res = await poll(id);
       expect(res.status).toBe(403);
@@ -151,7 +217,7 @@ describe('POST /api/v0/gateway/myJob', () => {
 
   it('returns job:null with nothing to do, and updates lastSeenAt', async () => {
     const id = makeDid();
-    await register(id);
+    await registerApproved(id);
     await col('embed-encoders').updateOne({ did: id.did }, { $set: { lastSeenAt: new Date(0) } });
     const res = await poll(id);
     expect(res.body).toEqual({ success: true, job: null });
@@ -160,7 +226,7 @@ describe('POST /api/v0/gateway/myJob', () => {
 
   it('hands out the oldest free non-short job and marks it encoding', async () => {
     const id = makeDid();
-    const enc = await register(id);
+    const enc = await registerApproved(id);
     const t = Date.now();
     const older = await makeVideo(ctx.database, { owner: 'erin', input_cid: 'QmOld', frontend_app: 'snapie', originalFilename: 'a.mp4' });
     const newer = await makeVideo(ctx.database, { owner: 'erin', input_cid: 'QmNew' });
@@ -187,7 +253,7 @@ describe('POST /api/v0/gateway/myJob', () => {
 
   it('never hands out premium, short, gated or legacy (unflagged) jobs', async () => {
     const id = makeDid();
-    await register(id);
+    await registerApproved(id);
     const kinds = [{ premium: true }, { short: true }, { gated: true }, { premium: undefined }, { short: undefined }];
     for (const k of kinds) {
       const v = await makeVideo(ctx.database);
@@ -200,8 +266,8 @@ describe('POST /api/v0/gateway/myJob', () => {
   it('skips jobs this encoder already failed, but another node can take them', async () => {
     const a = makeDid();
     const b = makeDid();
-    const encA = await register(a);
-    await register(b);
+    const encA = await registerApproved(a);
+    await registerApproved(b);
     const v = await makeVideo(ctx.database);
     await makeJob(ctx.database, { owner: v.owner, permlink: v.permlink, failedWorkers: [encA.name] });
     expect((await poll(a)).body.job).toBeNull();
@@ -210,7 +276,7 @@ describe('POST /api/v0/gateway/myJob', () => {
 
   it('a size-capped encoder only takes jobs of known size within its cap', async () => {
     const id = makeDid();
-    const enc = await register(id);
+    const enc = await registerApproved(id);
     await ctx.database.updateEncoder(enc.name, { maxFileSize: 5000 });
     const big = await makeVideo(ctx.database);
     const unknown = await makeVideo(ctx.database);
@@ -224,7 +290,7 @@ describe('POST /api/v0/gateway/myJob', () => {
 
   it('resets the job when its video is missing or has no input CID', async () => {
     const id = makeDid();
-    await register(id);
+    await registerApproved(id);
     await makeJob(ctx.database, { owner: 'nobody', permlink: 'no-video-row' });
     expect((await poll(id)).body).toEqual({ success: true, job: null });
     expect(await ctx.database.getJob('nobody', 'no-video-row')).toMatchObject({ status: 'pending', assignedWorker: null });
@@ -239,7 +305,7 @@ describe('POST /api/v0/gateway/myJob', () => {
   it('refuses a gated video even when the job record lacks gated:true', async () => {
     const err = quiet();
     const id = makeDid();
-    await register(id);
+    await registerApproved(id);
     const v = await makeVideo(ctx.database, { gated: true });
     await makeJob(ctx.database, { owner: v.owner, permlink: v.permlink });
     const res = await poll(id);
@@ -251,7 +317,7 @@ describe('POST /api/v0/gateway/myJob', () => {
   it('500s when the database fails', async () => {
     quiet();
     const id = makeDid();
-    await register(id);
+    await registerApproved(id);
     vi.spyOn(ctx.database, 'claimNextCommunityJob').mockRejectedValueOnce(new Error('x'));
     expect((await poll(id)).status).toBe(500);
   });

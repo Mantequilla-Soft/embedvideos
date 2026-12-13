@@ -33,6 +33,10 @@ The `tusd` Go binary (v2.9.2) runs as a child process on `127.0.0.1:1080`, spawn
 - **`pre-create` event** — auth (API key or upload token), user ban check, video document creation (non-partial uploads only), injects `X-Embed-URL` into tusd's 201 response via hook response headers. Partial uploads (parallel chunk pieces) are auth-validated but not DB-recorded — token is consumed only on the final concatenated upload.
 - **`post-finish` event** — tusd fires this *after* the 204 has already been sent to the client. The hook responds immediately, then runs IPFS pinning, DHT announcement, job creation, and temp file cleanup asynchronously via `setImmediate`.
 
+### Upload volume guards
+
+All upload paths write to one shared volume (`UPLOAD_DIR`). tusd runs with `--max-size` = `MAX_UPLOAD_SIZE` (`src/utils/tusd.ts`), the only place a deferred length (`Upload-Defer-Length`, and the length declared later on PATCH) can be held, since no hook runs for it; a token's smaller `maxFileSize` on a deferred upload is written into the upload's metadata (`max_size`) and checked in `post-finish`. `pre-create` refuses before the credentials are used (the token stays usable): over `MAX_UPLOAD_SIZE` (413), free space less the declared size below `UPLOAD_MIN_FREE_DISK_GB` (507 `insufficient_storage`, also on `/upload/simple` and `/upload/chunk/create`), and, through the `validateUploadAuth` guard, more than `UPLOAD_MAX_UNFINISHED_PER_USER` unfinished resumable uploads by one uploader (429 `too_many_unfinished_uploads`). The uploader tag (`upload_by` in the tus metadata) is the owner for token uploads and whole API-key uploads, and a hash of the client address for API-key parts (their `owner` is unverified). Counting and the stale sweep read the upload folder itself (`src/utils/uploadStore.ts`: `<id>` holds the bytes, `<id>.info` the description); `sweepStaleTusUploads` runs every 30 min with the cleanup service and removes uploads idle for `UPLOAD_STALE_HOURS`. Final (concatenated) uploads are never counted or capped: they are complete when created.
+
 IPFS pinning is **asynchronous** — clients receive their success response the moment the file lands on disk. tusd's Concatenation extension (enabled by default) allows `tus-js-client` `parallelUploads: 3` so three 10MB chunks upload simultaneously.
 
 After IPFS pinning completes, the `JobDispatcher` (polling every 30s) picks up the `pending` job and dispatches it to an encoder.
@@ -41,7 +45,7 @@ After IPFS pinning completes, the `JobDispatcher` (polling every 30s) picks up t
 
 **Managed encoders (push):** The dispatcher calls `POST {encoder.url}/encode` directly with the IPFS CID. These encoders must be reachable from this server.
 
-**Community encoders (pull):** They poll `POST /api/v0/gateway/myJob` on their own schedule. Auth is JWS signature (DID-based, via `src/utils/jws.ts`). Community encoders only receive free, non-short jobs (`premium=false, short=false`). They never get push-dispatched.
+**Community encoders (pull):** They poll `POST /api/v0/gateway/myJob` on their own schedule. Auth is JWS signature (DID-based, via `src/utils/jws.ts`). Community encoders only receive free, non-short jobs (`premium=false, short=false`). They never get push-dispatched. Registration (`updateNode`) is open, but a new node is inserted with `enabled: false, pendingApproval: true` and `myJob` answers 403 `pending_approval` until an admin enables it (`PATCH /admin/encoders/:name {enabled: true}`, which also sets `pendingApproval: false`). Both are `$setOnInsert`, so re-registering changes nothing an admin decided, and nodes registered before approvals existed (no `pendingApproval` field) keep their `enabled` as it was.
 
 ### Encoder tier system
 

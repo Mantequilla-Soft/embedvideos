@@ -245,7 +245,10 @@ commit real values.
 | `UPLOAD_DIR` | Temp storage for uploads in flight | `./uploads` |
 | `TUSD_PORT` | Port tusd listens on (127.0.0.1 only) | `1080` |
 | `TUSD_BINARY_PATH` | Path to the tusd binary | `./bin/tusd` |
-| `MAX_UPLOAD_SIZE` | Hard cap per video in bytes, every upload path | 5 GiB |
+| `MAX_UPLOAD_SIZE` | Hard cap per video in bytes, every upload path (tusd's `--max-size` too, so a deferred length is held to it) | 5 GiB |
+| `UPLOAD_MIN_FREE_DISK_GB` | New uploads are refused (507) when the upload volume's free space, less the upload's size, would drop below this; `0` turns it off | `20` |
+| `UPLOAD_MAX_UNFINISHED_PER_USER` | Resumable uploads (tus uploads and parts, chunked sessions) one uploader may have unfinished at once (429); `0` turns it off | `20` |
+| `UPLOAD_STALE_HOURS` | tus uploads with no progress for this long are removed (every 30 min, with the cleanup service), and stop counting as unfinished; `0` turns the removal off | `12` |
 | `BASE_URL` | Player base for embed URLs | `https://play.3speak.tv/embed` |
 | `ADMIN_PASSWORD` | Admin panel and `/admin/*` password | `change-me-in-production` (change it) |
 | `IP_HASH_SECRET` | Key for the keyed uploader address hashes; empty records nothing | empty |
@@ -379,10 +382,17 @@ Send a Bearer token or `X-API-Key`.
 | `replaces` | Permlink of the video being replaced, API key uploads only |
 
 The creation response carries `X-Embed-URL` (also on the final 204 for mobile SDKs) and,
-on a daily-limit refusal, `Retry-After`; both are exposed to browsers via CORS. Refusals
+on a daily-limit or storage refusal, `Retry-After`; both are exposed to browsers via CORS. Refusals
 are JSON: 401 (bad key or token), 403 (token used, wrong origin, banned owner), 409
 (permlink taken), 413 (over the token's size or `MAX_UPLOAD_SIZE`), 429
-(`daily_upload_limit`).
+(`daily_upload_limit`, or `too_many_unfinished_uploads` with `limit`), 507
+(`insufficient_storage`, the server is short of space; try again later or another server).
+
+`Upload-Defer-Length` is accepted. The length a deferred upload declares later, and the
+bytes it receives before that, are held to `MAX_UPLOAD_SIZE` by tusd; a token's smaller
+`max_file_size` is checked when the upload finishes, and a larger upload is not processed
+(its video is marked `failed`). An upload, or a part of a parallel upload, that receives no
+bytes for `UPLOAD_STALE_HOURS` is removed and has to start again.
 
 #### Fallback uploads
 
@@ -401,7 +411,10 @@ optional fields as the tus metadata (`filename`, `owner`, `short`, `permlink`,
 | `POST /upload/chunk/finish` | `sessionId` → 201 `{success, embed_url, permlink, owner}` once every chunk is in |
 
 Chunk sessions live in the memory of the instance that created them and expire after 2
-hours idle, so send every request of one session to the same server.
+hours idle, so send every request of one session to the same server. `/upload/simple` and
+`/upload/chunk/create` answer 507 `insufficient_storage` like the tus endpoint, and an open
+chunk session counts toward `UPLOAD_MAX_UNFINISHED_PER_USER` (429
+`too_many_unfinished_uploads`).
 
 ### Videos
 
@@ -515,16 +528,20 @@ when the count cannot be read (uploads are not blocked then).
 
 | Endpoint | Auth | Description |
 |---|---|---|
-| `GET /health` | public | `{status, service, activeUploads, freeDiskPct}`, also a load signal for picking the least busy server |
+| `GET /health` | public | `{status, service, activeUploads, freeDiskPct, acceptingUploads}`, also a load signal for picking the least busy server; `acceptingUploads` is `false` while new uploads are refused for lack of space |
 | `GET /api/v0/encoders/status` | public | Every encoder: `name`, `access` (`managed` or `community`), `operator`, `lastSeenAt` |
 | `GET /api/v0/encoders/community` | public | Community encoders with `enabled`, `banned`, `lastSeenAt`, `commit`, `behindBy` and `alive` (polled in the last 5 minutes) |
 | `POST /webhook` | `WEBHOOK_API_KEY` or per-job token | Encoder result: `{owner, permlink, status: "complete" \| "failed", manifest_cid, ...}` |
 | `POST /webhook/progress` | `WEBHOOK_API_KEY` or per-job token | `{owner, permlink, progress, stage?}` |
-| `POST /api/v0/gateway/updateNode`, `/myJob`, `/heartbeat` | JWS signed by the encoder's DID | Community encoder registration, job pull and heartbeat |
+| `POST /api/v0/gateway/updateNode`, `/myJob`, `/heartbeat` | JWS signed by the encoder's DID | Community encoder registration, job pull and heartbeat. A newly registered encoder starts disabled (`pendingApproval: true`) and `/myJob` answers 403 `pending_approval` until an admin enables it |
 | `POST /tusd-hooks` | loopback only | tusd hook receiver, not for clients |
 
 Managed encoders receive jobs at `POST {encoder.url}/encode`. Encoder setup lives in
 [3speakencoder](https://github.com/Mantequilla-Soft/3speakencoder).
+
+A community encoder registers itself with `updateNode`, but gets no jobs until an admin
+enables it (admin panel, or `PATCH /admin/encoders/:name` with `{"enabled": true}`). A
+re-registration never changes `enabled`, `banned` or the tier an admin set.
 
 ### Admin
 
@@ -606,6 +623,10 @@ with `npx ts-node --transpile-only scripts/test-upload-limits.ts`.
   any instance reachable from the internet.
 - **tusd and its hooks stay on loopback.** tusd binds to `127.0.0.1`, and `/tusd-hooks`
   refuses any caller that is not local.
+- **The upload volume is guarded.** Every length tusd accepts, declared or deferred, is held
+  to `MAX_UPLOAD_SIZE`; one uploader can only keep `UPLOAD_MAX_UNFINISHED_PER_USER` resumable
+  uploads open; uploads that stop moving are removed after `UPLOAD_STALE_HOURS`; and new
+  uploads are refused while free space is below `UPLOAD_MIN_FREE_DISK_GB`.
 - **No raw addresses are stored.** With `IP_HASH_SECRET` set, uploads record only keyed
   hashes of the client address and its network; rotating the key makes old hashes
   unlinkable.

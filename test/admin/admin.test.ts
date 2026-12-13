@@ -375,6 +375,22 @@ describe('/admin/encoders', () => {
     expect((await ctx.database.getEncoder('dup'))!.url).toBe(base.url);
   });
 
+  it('PATCH enabled:true approves a self-registered community encoder; disabling keeps it approved', async () => {
+    const r = await api();
+    await ctx.database.createEncoder({
+      name: 'pend1', did: 'did:key:pend1', url: '', apiKey: '', enabled: false, pendingApproval: true, access: 'community',
+      createdAt: new Date(), updatedAt: new Date(),
+    } as any);
+    const listed = (await r.get('/admin/encoders').set(ADMIN)).body.encoders.find((e: any) => e.name === 'pend1');
+    expect(listed).toMatchObject({ enabled: false, pendingApproval: true });
+
+    const res = await r.patch('/admin/encoders/pend1').set(ADMIN).send({ enabled: true });
+    expect(res.status).toBe(200);
+    expect(await ctx.database.getEncoder('pend1')).toMatchObject({ enabled: true, pendingApproval: false });
+    await r.patch('/admin/encoders/pend1').set(ADMIN).send({ enabled: false });
+    expect(await ctx.database.getEncoder('pend1')).toMatchObject({ enabled: false, pendingApproval: false });
+  });
+
   it('PATCH updates every editable field', async () => {
     const r = await api();
     await r.post('/admin/encoders').set(ADMIN).send({ name: 'p1', ...base });

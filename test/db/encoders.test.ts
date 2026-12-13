@@ -59,7 +59,7 @@ describe('community encoders', () => {
       $unset: {},
     });
     expect(enc).toMatchObject({
-      name: `community-${DID.slice(-12)}`, did: DID, url: '', apiKey: '', enabled: true,
+      name: `community-${DID.slice(-12)}`, did: DID, url: '', apiKey: '', enabled: false, pendingApproval: true,
       access: 'community', tier: 'lite', banned: false, maxFileSize: null,
       displayName: 'My Node', hiveAccount: 'nodeop', peerId: 'peer1', commitHash: 'abc',
       encoderCommit: 'a'.repeat(40), behindBy: 3,

@@ -84,11 +84,28 @@ describe('credentials', () => {
     expect(await auth({ ...bearer(t.token), Origin: ['https://ok.test'] })).toMatchObject({ ok: true });
   });
 
-  it('enforces the token\'s size limit, except on partial uploads', async () => {
+  it('enforces the token\'s size limit, on parts of a parallel upload too', async () => {
     const t = mintToken(config.uploadTokenSecret, { owner: owner(), maxFileSize: 100 });
     expect(await auth(bearer(t.token), {}, false, 101)).toEqual({ ok: false, status: 413, error: 'File size exceeds token limit' });
-    expect(await auth(bearer(t.token), {}, true, 101)).toMatchObject({ ok: true });
-    expect(await auth(bearer(t.token), {}, false, 100)).toMatchObject({ ok: true });
+    // A part larger than the whole file may be can never finish.
+    expect(await auth(bearer(t.token), {}, true, 101)).toEqual({ ok: false, status: 413, error: 'File size exceeds token limit' });
+    expect(await auth(bearer(t.token), {}, true, 100)).toMatchObject({ ok: true });
+    expect(await auth(bearer(t.token), {}, false, 100)).toMatchObject({ ok: true, viaToken: true, tokenMaxFileSize: 100 });
+  });
+
+  it('applies the caller\'s guard once the uploader is known, before the token is used', async () => {
+    const who = owner();
+    const t = mintToken(config.uploadTokenSecret, { owner: who });
+    const seen: unknown[] = [];
+    const refuse = async (ctx: unknown) => { seen.push(ctx); return { ok: false as const, status: 429, error: 'nope' }; };
+    expect(await validateUploadAuth(bearer(t.token), {}, SIZE, database, config, false, undefined, refuse)).toEqual({ ok: false, status: 429, error: 'nope' });
+    expect(seen).toEqual([{ owner: who, viaToken: true, isPartial: false }]);
+    // Refused by the guard: the token was not used.
+    const pass = async (ctx: unknown) => { seen.push(ctx); return null; };
+    expect(await validateUploadAuth(bearer(t.token), {}, SIZE, database, config, false, undefined, pass)).toMatchObject({ ok: true, owner: who });
+    expect(await validateUploadAuth({ 'X-Api-Key': [key] }, { owner: 'Someone' }, SIZE, database, config, true, undefined, pass))
+      .toMatchObject({ ok: true, viaToken: false, tokenMaxFileSize: null });
+    expect(seen.at(-1)).toEqual({ owner: 'someone', viaToken: false, isPartial: true });
   });
 });
 
@@ -102,7 +119,7 @@ describe('token claims and metadata', () => {
     expect(r).toEqual({
       ok: true, owner: who, permlink: 'tokperm1', frontend_app: 'signed-app', short: true, gated: true,
       allowlist: ['guest1'], publicAt: null, deferEncode: true, originalFilename: 'a.mp4', duration: 12.5, size: SIZE,
-      streamVod: undefined, replacesExisting: null,
+      streamVod: undefined, replacesExisting: null, viaToken: true, tokenMaxFileSize: 1024 * 1024 * 1024,
     });
     // The user row is created on first upload.
     expect(await rawDb(database).collection('embed-users').findOne({ username: who })).toMatchObject({ banned: false, premium: false });

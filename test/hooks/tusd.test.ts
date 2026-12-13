@@ -19,7 +19,7 @@ function fakeProc() {
   return proc;
 }
 
-const cfg = { tusdBinaryPath: './bin/tusd', uploadDir: './uploads', tusdPort: 1080 } as any;
+const cfg = { tusdBinaryPath: './bin/tusd', uploadDir: './uploads', tusdPort: 1080, maxUploadSize: 5 * 1024 * 1024 * 1024 } as any;
 
 let proc: any;
 let log: ReturnType<typeof vi.spyOn>;
@@ -48,7 +48,8 @@ describe('startTusd', () => {
     expect(flag(args, '--upload-dir')).toBe(path.resolve('./uploads'));
     expect(flag(args, '--hooks-http')).toBe('http://127.0.0.1:3123/tusd-hooks');
     expect(flag(args, '--hooks-enabled-events')).toBe('pre-create,pre-finish,post-finish');
-    expect(flag(args, '--max-size')).toBe('0');
+    // tusd holds declared and deferred lengths to MAX_UPLOAD_SIZE itself.
+    expect(flag(args, '--max-size')).toBe(String(5 * 1024 * 1024 * 1024));
     expect(args).toContain('--behind-proxy');
     // The browser must be able to read the embed URL and the daily-limit Retry-After.
     expect(flag(args, '--cors-expose-headers').split(',')).toEqual(expect.arrayContaining(['X-Embed-URL', 'Retry-After']));

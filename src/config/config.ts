@@ -33,6 +33,25 @@ export interface Config {
   // Hard cap on a single video upload's total size, enforced in the pre-create
   // hook for every upload regardless of auth method (API key or token). Default 5 GiB.
   maxUploadSize: number;
+  /**
+   * UPLOAD_STALE_HOURS (default 12, 0 = off). A tus upload that has not moved
+   * for this long is removed from the upload folder by the stale-upload sweep,
+   * and only uploads that moved within this window count toward
+   * maxUnfinishedUploadsPerUser. See src/utils/uploadStore.ts.
+   */
+  uploadStaleHours: number;
+  /**
+   * UPLOAD_MAX_UNFINISHED_PER_USER (default 20, 0 = no cap). Resumable uploads
+   * (tus uploads and their parallel parts, chunked sessions) one uploader may
+   * have unfinished at once. A parallel upload counts once per part.
+   */
+  maxUnfinishedUploadsPerUser: number;
+  /**
+   * UPLOAD_MIN_FREE_DISK_GB (default 20, 0 = off), stored in bytes. A new
+   * upload is refused (507) when the free space on the upload volume, less the
+   * upload's declared size, would drop below this.
+   */
+  minFreeDiskBytes: number;
   // When false, the JobDispatcher poll loop is not started. Set on secondary
   // deployments that share a Mongo embed-jobs collection with a primary so only
   // one instance dispatches encoder jobs (the dispatch path is not atomic across
@@ -101,6 +120,12 @@ export interface UploadLimitsConfig {
 
 function parseCount(raw: string | undefined, fallback: number): number {
   const n = parseInt(raw ?? '', 10);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+/** A non-negative number (fractions allowed); anything else is the fallback. */
+function parseAmount(raw: string | undefined, fallback: number): number {
+  const n = Number((raw ?? '').trim() || NaN);
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
@@ -191,6 +216,9 @@ export function loadConfig(): Config {
     uploadTokenMaxTtl: parseInt(process.env.UPLOAD_TOKEN_MAX_TTL || '1800', 10),
     uploadTokenMaxFileSize: parseInt(process.env.UPLOAD_TOKEN_MAX_FILE_SIZE || String(1024 * 1024 * 1024), 10),
     maxUploadSize: parseInt(process.env.MAX_UPLOAD_SIZE || String(5 * 1024 * 1024 * 1024), 10),
+    uploadStaleHours: parseAmount(process.env.UPLOAD_STALE_HOURS, 12),
+    maxUnfinishedUploadsPerUser: parseCount(process.env.UPLOAD_MAX_UNFINISHED_PER_USER, 20),
+    minFreeDiskBytes: Math.round(parseAmount(process.env.UPLOAD_MIN_FREE_DISK_GB, 20) * 1024 * 1024 * 1024),
     dispatcherEnabled: process.env.DISPATCHER_ENABLED !== 'false',
     gateUrl: process.env.GATE_URL || '',
     gateInternalApiKey: process.env.GATE_INTERNAL_API_KEY || '',

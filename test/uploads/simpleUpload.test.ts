@@ -310,6 +310,23 @@ describe('POST /upload/simple: errors are answered, never crash the process', ()
     }
   });
 
+  it('refuses with 507 while the volume is short of space, before the file is written, leaving the token usable', async () => {
+    const { token } = mintToken(config.uploadTokenSecret, { owner: owner() });
+    const send = async () => (await api()).post('/upload/simple').field('token', token).attach('file', FILE, 'a.mp4');
+    const saved = config.minFreeDiskBytes;
+    config.minFreeDiskBytes = Number.MAX_SAFE_INTEGER;
+    try {
+      const res = await send();
+      expect(res.status).toBe(507);
+      expect(res.body.code).toBe('insufficient_storage');
+      expect(res.headers['retry-after']).toBe('900');
+      expect(newLeftovers()).toEqual([]);
+    } finally {
+      config.minFreeDiskBytes = saved;
+    }
+    expect((await send()).status).toBe(201);
+  });
+
   it('stores the owner lowercased, however the client spelled it', async () => {
     const who = owner();
     const res = await (await api()).post('/upload/simple').set('X-API-Key', key)
