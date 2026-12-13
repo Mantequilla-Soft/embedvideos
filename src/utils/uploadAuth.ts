@@ -35,6 +35,10 @@ export interface AuthSuccess {
    * Written onto the row as `replaces_existing` / `replaces_target`.
    */
   replacesExisting: string | null;
+  /** Credentials were a signed upload token (so `owner` is the token's). */
+  viaToken: boolean;
+  /** The token's own size limit (bytes), or null for API-key uploads and tokens without one. */
+  tokenMaxFileSize: number | null;
 }
 
 export interface AuthFailure {
@@ -50,6 +54,13 @@ export interface AuthFailure {
 export type AuthResult = AuthSuccess | AuthFailure;
 
 /**
+ * An extra refusal the caller applies once the uploader is known, before the
+ * upload token is used up (so a refused upload leaves it usable). Used for the
+ * cap on unfinished uploads per uploader.
+ */
+export type UploadGuard = (ctx: { owner: string; viaToken: boolean; isPartial: boolean }) => Promise<AuthFailure | null>;
+
+/**
  * Validate auth headers and extract upload metadata from a tusd pre-create hook payload.
  *
  * isPartial=true: validate credentials only, skip token consumption, skip user DB operations.
@@ -62,7 +73,8 @@ export async function validateUploadAuth(
   database: Database,
   config: Config,
   isPartial: boolean = false,
-  limiter?: UploadLimiter
+  limiter?: UploadLimiter,
+  guard?: UploadGuard
 ): Promise<AuthResult> {
   const h: Record<string, string[]> = {};
   for (const [k, v] of Object.entries(headers)) {
@@ -106,7 +118,9 @@ export async function validateUploadAuth(
       }
     }
 
-    if (!isPartial && tokenClaims.maxFileSize && uploadSize && uploadSize > tokenClaims.maxFileSize) {
+    // Parts of a parallel upload too: a part larger than the whole file may
+    // be can never become a valid upload.
+    if (tokenClaims.maxFileSize && uploadSize && uploadSize > tokenClaims.maxFileSize) {
       return { ok: false, status: 413, error: 'File size exceeds token limit' };
     }
 
@@ -181,6 +195,11 @@ export async function validateUploadAuth(
     } else if (user.banned) {
       return { ok: false, status: 403, error: 'User is banned from uploading' };
     }
+  }
+
+  if (guard) {
+    const refusal = await guard({ owner, viaToken: !!tokenClaims, isPartial });
+    if (refusal) return refusal;
   }
 
   // The permlink names the video row (unique index). A client-chosen one that
@@ -262,5 +281,9 @@ export async function validateUploadAuth(
     }
   }
 
-  return { ok: true, owner, permlink, frontend_app, short, gated, allowlist, publicAt, deferEncode, originalFilename, duration, size, streamVod, replacesExisting };
+  return {
+    ok: true, owner, permlink, frontend_app, short, gated, allowlist, publicAt, deferEncode, originalFilename, duration, size, streamVod, replacesExisting,
+    viaToken: !!tokenClaims,
+    tokenMaxFileSize: tokenClaims?.maxFileSize && tokenClaims.maxFileSize > 0 ? tokenClaims.maxFileSize : null,
+  };
 }

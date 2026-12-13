@@ -13,6 +13,7 @@ const KEYS = [
   'UPLOAD_DAILY_LIMITS_ENABLED', 'UPLOAD_LIMIT_FREE_UPLOADS_CAPPED', 'UPLOAD_LIMIT_VIDEOS_PER_DAY', 'UPLOAD_LIMIT_SHORTS_PER_DAY',
   'UPLOAD_LIMIT_EXEMPT', 'UPLOAD_LIMIT_WARMUP_LOOKUP_URL', 'UPLOAD_LIMIT_HIVE_NODES', 'UPLOAD_UPGRADE_URL',
   'UPLOAD_PUBLISH_CHECK_ENABLED', 'UPLOAD_PUBLISH_CHECK_URL', 'UPLOAD_PUBLISH_CHECK_SKIP_APPS',
+  'UPLOAD_STALE_HOURS', 'UPLOAD_MAX_UNFINISHED_PER_USER', 'UPLOAD_MIN_FREE_DISK_GB',
 ];
 let saved: Record<string, string | undefined>;
 
@@ -56,6 +57,9 @@ describe('loadConfig defaults', () => {
       uploadTokenMaxTtl: 1800,
       uploadTokenMaxFileSize: 1024 * 1024 * 1024,
       maxUploadSize: 5 * 1024 * 1024 * 1024,
+      uploadStaleHours: 12,
+      maxUnfinishedUploadsPerUser: 20,
+      minFreeDiskBytes: 20 * 1024 * 1024 * 1024,
       dispatcherEnabled: true,
       gateUrl: '',
       gateInternalApiKey: '',
@@ -101,6 +105,18 @@ describe('loadConfig from env', () => {
       uploadTokenMaxFileSize: 1000, maxUploadSize: 2000, dispatcherEnabled: false, gateUrl: 'https://gate',
       gateInternalApiKey: 'gk', gateCdnBase: 'https://cdn',
     });
+  });
+
+  it('reads the upload storage guards, 0 switching each off', () => {
+    Object.assign(process.env, { UPLOAD_STALE_HOURS: '1.5', UPLOAD_MAX_UNFINISHED_PER_USER: '4', UPLOAD_MIN_FREE_DISK_GB: '0.5' });
+    expect(loadConfig()).toMatchObject({ uploadStaleHours: 1.5, maxUnfinishedUploadsPerUser: 4, minFreeDiskBytes: 512 * 1024 * 1024 });
+    Object.assign(process.env, { UPLOAD_STALE_HOURS: '0', UPLOAD_MAX_UNFINISHED_PER_USER: '0', UPLOAD_MIN_FREE_DISK_GB: '0' });
+    expect(loadConfig()).toMatchObject({ uploadStaleHours: 0, maxUnfinishedUploadsPerUser: 0, minFreeDiskBytes: 0 });
+  });
+
+  it('falls back to the storage guard defaults on negative or non-numeric values', () => {
+    Object.assign(process.env, { UPLOAD_STALE_HOURS: '-1', UPLOAD_MAX_UNFINISHED_PER_USER: 'lots', UPLOAD_MIN_FREE_DISK_GB: 'x' });
+    expect(loadConfig()).toMatchObject({ uploadStaleHours: 12, maxUnfinishedUploadsPerUser: 20, minFreeDiskBytes: 20 * 1024 * 1024 * 1024 });
   });
 
   it('only "false" turns cleanup and the dispatcher off', () => {

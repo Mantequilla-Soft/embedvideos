@@ -190,6 +190,47 @@ describe('POST /upload/chunk/create', () => {
     expect(retry.body.permlink).toBe(claims.permlink);
   });
 
+  it('refuses with 507 while the volume is short of space, leaving the token usable', async () => {
+    const { token } = mintToken(config.uploadTokenSecret, { owner: owner() });
+    const before = readdirSync(config.uploadDir).length;
+    const saved = config.minFreeDiskBytes;
+    config.minFreeDiskBytes = Number.MAX_SAFE_INTEGER;
+    try {
+      const res = await create({ token, size: String(SIZE), chunkSize: String(MIN) }, {});
+      expect(res.status).toBe(507);
+      expect(res.body.code).toBe('insufficient_storage');
+      expect(res.headers['retry-after']).toBe('900');
+      expect(readdirSync(config.uploadDir).length).toBe(before);
+    } finally {
+      config.minFreeDiskBytes = saved;
+    }
+    expect((await create({ token, size: String(SIZE), chunkSize: String(MIN) }, {})).status).toBe(201);
+  });
+
+  it('caps the sessions one uploader may have open, leaving the token usable', async () => {
+    const saved = config.maxUnfinishedUploadsPerUser;
+    config.maxUnfinishedUploadsPerUser = 2;
+    const who = owner();
+    try {
+      const first = await create({ owner: who, size: String(SIZE), chunkSize: String(MIN) });
+      expect(first.status).toBe(201);
+      expect((await create({ owner: who, size: String(SIZE), chunkSize: String(MIN) })).status).toBe(201);
+      const { token } = mintToken(config.uploadTokenSecret, { owner: who });
+      const before = readdirSync(config.uploadDir).length;
+      const third = await create({ token, size: String(SIZE), chunkSize: String(MIN) }, {});
+      expect(third.status).toBe(429);
+      expect(third.body).toMatchObject({ code: 'too_many_unfinished_uploads', limit: 2 });
+      expect(readdirSync(config.uploadDir).length).toBe(before);
+      // Someone else is not affected.
+      expect((await create({ owner: owner(), size: String(SIZE), chunkSize: String(MIN) })).status).toBe(201);
+      // A session that ends frees its place.
+      mod.chunkSessions.get(first.body.sessionId).finished = true;
+      expect((await create({ token, size: String(SIZE), chunkSize: String(MIN) }, {})).status).toBe(201);
+    } finally {
+      config.maxUnfinishedUploadsPerUser = saved;
+    }
+  });
+
   it('a taken permlink gets a 409 and no temp file', async () => {
     const who = owner();
     const taken = await seedVideo(database, who, { agoMs: 25 * 60 * 60 * 1000 }); // outside the daily window

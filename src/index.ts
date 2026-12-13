@@ -3,7 +3,7 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import { createProxyMiddleware } from 'http-proxy-middleware';
 import { startTusd } from './utils/tusd';
-import { validateUploadAuth } from './utils/uploadAuth';
+import { validateUploadAuth, AuthFailure, UploadGuard } from './utils/uploadAuth';
 import busboy from 'busboy';
 import path from 'path';
 import { unlinkSync, statfsSync, createWriteStream, promises as fsp, lstatSync, realpathSync } from 'fs';
@@ -25,6 +25,7 @@ import { clientIpFrom, ipHashes } from './utils/ipHash';
 import { parseReportedVersion, buildRegistrationVersionUpdate, buildHeartbeatVersionUpdate } from './utils/encoderVersion';
 import { getUploadLimiter, normalizeOwner, verifyReplacementTarget } from './utils/uploadLimits';
 import { ownerProofOk, UPLOAD_PERMLINK } from './ownerProof';
+import { listTusUploads, countActiveUnfinished, sweepStaleUploads, freeDiskBytes, uploadTag, UPLOAD_BY_KEY } from './utils/uploadStore';
 
 dotenv.config();
 
@@ -425,6 +426,15 @@ app.post('/upload/simple', (req: Request, res: Response) => {
         return;
       }
       if (responded) { stream.resume(); return; }
+      // Short of space: refused before a byte is written. The request's length
+      // is the closest to the file size known at this point.
+      const noRoom = await storageRefusal(Number(req.headers['content-length']) || 0);
+      if (noRoom) {
+        stream.resume();
+        fail(noRoom.status, noRoom.error, noRoom.body, noRoom.headers);
+        return;
+      }
+      if (responded) { stream.resume(); return; }
 
       tempPath = path.join(path.resolve(config.uploadDir), `simple-${generateVideoId()}`);
       const ws = createWriteStream(tempPath);
@@ -567,6 +577,90 @@ export function reapChunkSessions(now = Date.now()): void {
 const chunkReaper = setInterval(() => reapChunkSessions(), 10 * 60 * 1000);
 if (typeof chunkReaper.unref === 'function') chunkReaper.unref();
 
+// ---- Upload storage guards ----------------------------------------------------
+// Every upload path writes to the shared upload volume. Three limits keep it from
+// filling up: a new upload is refused while the volume is short of space
+// (UPLOAD_MIN_FREE_DISK_GB), one uploader may only have so many resumable uploads
+// unfinished at once (UPLOAD_MAX_UNFINISHED_PER_USER), and tus uploads that stop
+// moving are removed after UPLOAD_STALE_HOURS (sweepStaleTusUploads). The largest
+// single upload is MAX_UPLOAD_SIZE, which tusd itself enforces (src/utils/tusd.ts).
+const HOUR_MS = 60 * 60 * 1000;
+const GIB = 1024 * 1024 * 1024;
+
+/** How recently an unfinished upload must have moved to count as open. */
+function openUploadWindowMs(): number {
+  return (config.uploadStaleHours > 0 ? config.uploadStaleHours : 12) * HOUR_MS;
+}
+
+/**
+ * Refusal (507) for a new upload while the upload volume is short of space:
+ * the free space, less what this upload declares, must stay at or above
+ * UPLOAD_MIN_FREE_DISK_GB. When the free space cannot be read the upload goes ahead.
+ */
+export async function storageRefusal(incomingBytes: number): Promise<AuthFailure | null> {
+  if (!(config.minFreeDiskBytes > 0)) return null;
+  const free = await freeDiskBytes(path.resolve(config.uploadDir));
+  const incoming = Number.isFinite(incomingBytes) && incomingBytes > 0 ? incomingBytes : 0;
+  if (free === null || free - incoming >= config.minFreeDiskBytes) return null;
+  console.warn(
+    `Upload refused: ${(free / GIB).toFixed(1)} GiB free on the upload volume, ` +
+    `${(incoming / GIB).toFixed(2)} GiB declared, ${(config.minFreeDiskBytes / GIB).toFixed(1)} GiB kept free`
+  );
+  const error = 'The upload server is short on storage space right now. Please try again later.';
+  return { ok: false, status: 507, error, body: { error, code: 'insufficient_storage' }, headers: { 'Retry-After': '900' } };
+}
+
+/**
+ * Refusal (429) when `tag` already has UPLOAD_MAX_UNFINISHED_PER_USER resumable
+ * uploads open: tus uploads and parts that moved within the stale window, and
+ * chunked sessions. When the upload folder cannot be read the upload goes ahead.
+ */
+async function unfinishedUploadsRefusal(tag: string | null): Promise<AuthFailure | null> {
+  const cap = config.maxUnfinishedUploadsPerUser;
+  if (!(cap > 0) || !tag) return null;
+  let open: number;
+  try {
+    open = countActiveUnfinished(await listTusUploads(path.resolve(config.uploadDir)), tag, openUploadWindowMs());
+  } catch (err) {
+    console.warn('Unfinished upload count failed, upload let through:', (err as Error)?.message || err);
+    return null;
+  }
+  for (const s of chunkSessions.values()) {
+    if (!s.finished && `owner:${s.owner}` === tag) open += 1;
+  }
+  if (open < cap) return null;
+  console.warn(`Upload refused: ${tag} has ${open} unfinished uploads (cap ${cap})`);
+  const error = 'Too many unfinished uploads. Finish or cancel one, or try again later.';
+  return { ok: false, status: 429, error, body: { error, code: 'too_many_unfinished_uploads', limit: cap } };
+}
+
+/** validateUploadAuth guard for a resumable upload: the unfinished-upload cap. */
+function unfinishedUploadsGuard(headers: Record<string, string | string[] | undefined>): UploadGuard {
+  return ({ owner, viaToken, isPartial }) => unfinishedUploadsRefusal(uploadTag(owner, viaToken, isPartial, headers));
+}
+
+/**
+ * Removes tus uploads that have not moved for UPLOAD_STALE_HOURS (see
+ * sweepStaleUploads in src/utils/uploadStore.ts for what counts as stale).
+ * Started with the cleanup service; a client that comes back later starts its
+ * upload again.
+ */
+export async function sweepStaleTusUploads(now = Date.now()): Promise<void> {
+  if (!(config.uploadStaleHours > 0)) return;
+  try {
+    const r = await sweepStaleUploads(path.resolve(config.uploadDir), config.uploadStaleHours * HOUR_MS, now);
+    if (r.removed || r.errors) {
+      console.log(
+        `Stale upload sweep: removed ${r.removed} upload(s) idle for ${config.uploadStaleHours}h+, ` +
+        `${(r.bytesFreed / (1024 * 1024)).toFixed(1)} MB freed${r.errors ? `, ${r.errors} error(s)` : ''}`
+      );
+    }
+  } catch (err) {
+    console.error('Stale upload sweep failed:', err);
+  }
+}
+const STALE_UPLOAD_SWEEP_MS = 30 * 60 * 1000;
+
 // Parse a small multipart request: all fields, plus (optionally) ONE file part
 // buffered in memory (bounded by CHUNK_PART_MAX). Chunk bodies are small by design.
 function parseChunkRequest(
@@ -638,6 +732,13 @@ app.post('/upload/chunk/create', async (req: Request, res: Response) => {
     if (fields[k]) metadata[k] = fields[k];
   }
 
+  // Short of space: refused before anything is allocated or the token is used.
+  const noRoom = await storageRefusal(totalSize);
+  if (noRoom) {
+    if (noRoom.headers) res.set(noRoom.headers);
+    return res.status(noRoom.status).json(noRoom.body ?? { error: noRoom.error });
+  }
+
   // Pre-size the file (sparse) so out-of-order positioned writes always land in
   // range. Done before the auth check, which consumes the token: a disk that
   // cannot take the file is answered with the token still usable and no row
@@ -655,7 +756,8 @@ app.post('/upload/chunk/create', async (req: Request, res: Response) => {
 
   let auth: Awaited<ReturnType<typeof validateUploadAuth>>;
   try {
-    auth = await validateUploadAuth(synthHeaders, metadata, totalSize, database, config, false);
+    auth = await validateUploadAuth(synthHeaders, metadata, totalSize, database, config, false, undefined,
+      unfinishedUploadsGuard(req.headers));
   } catch (err) {
     dropTempFile();
     console.error('Chunked upload: auth check failed:', err);
@@ -898,6 +1000,14 @@ export function uploadFilePath(raw: unknown, id?: unknown): string | null {
   }
 }
 
+/**
+ * MetaData key carrying a token's size limit on a deferred-length upload, so
+ * post-finish can hold the finished upload to it. Written by the pre-create hook
+ * (tusd replaces the client's metadata with what the hook returns), so a client
+ * cannot set or lift it.
+ */
+const MAX_SIZE_KEY = 'max_size';
+
 // Headers a proxy adds. tusd calls the hooks directly and sends none of them,
 // so a hook request carrying one came through nginx or Cloudflare.
 const PROXY_HEADERS = ['x-forwarded-for', 'x-real-ip', 'cf-connecting-ip', 'forwarded', 'via'];
@@ -916,35 +1026,58 @@ async function handleTusdHook(req: Request, res: Response) {
 
   if (Type === 'pre-create') {
     const isPartial = !!Upload?.IsPartial;
+    // The final upload of a parallel upload joins parts already on disk: it is
+    // complete the moment it exists, so it does not count as unfinished.
+    const isFinal = !!Upload?.IsFinal;
+    // 0 while the length is deferred (Upload-Defer-Length): tusd's --max-size
+    // holds such an upload to MAX_UPLOAD_SIZE as its bytes arrive.
+    const declared = typeof Upload?.Size === 'number' && Upload.Size > 0 ? Upload.Size : 0;
+    const requestHeaders = HTTPRequest?.Header || {};
+
+    // Hard size cap, enforced for every upload and part regardless of auth
+    // method, before the credentials are checked (a refusal leaves the token
+    // usable). For parallel/Concatenation uploads the final upload's Size is
+    // the sum of the already-uploaded parts. tusd's --max-size refuses these
+    // first; this is the same rule, kept here too.
+    if (declared > config.maxUploadSize) {
+      console.warn(`Upload rejected: size ${declared} bytes exceeds cap ${config.maxUploadSize}`);
+      return res.json(tusdReject(413, {
+        error: `Video exceeds the maximum allowed size of ${Math.round(config.maxUploadSize / (1024 * 1024 * 1024))}GB`,
+      }));
+    }
+
+    const noRoom = await storageRefusal(declared);
+    if (noRoom) {
+      return res.json(tusdReject(noRoom.status, noRoom.body ?? { error: noRoom.error }, noRoom.headers));
+    }
+
     const authResult = await validateUploadAuth(
-      HTTPRequest?.Header || {},
+      requestHeaders,
       Upload?.MetaData || {},
-      Upload?.Size || null,
+      declared || null,
       database,
       config,
-      isPartial
+      isPartial,
+      undefined,
+      isFinal ? undefined : unfinishedUploadsGuard(requestHeaders)
     );
 
     if (!authResult.ok) {
       return res.json(tusdReject(authResult.status, authResult.body ?? { error: authResult.error }, authResult.headers));
     }
 
-    // Partial uploads are just chunk pieces — allow through without a DB record or embed URL.
+    const tag = uploadTag(authResult.owner, authResult.viaToken, isPartial, requestHeaders);
+
+    // Partial uploads are just chunk pieces: no DB record or embed URL. Their
+    // metadata only gains the uploader tag, which counts them as unfinished
+    // (a tag the client sent itself is dropped).
     if (isPartial) {
-      return res.json({});
+      const { [UPLOAD_BY_KEY]: _clientTag, ...clientMeta } =
+        Upload?.MetaData && typeof Upload.MetaData === 'object' ? Upload.MetaData : {} as Record<string, string>;
+      return res.json({ ChangeFileInfo: { MetaData: { ...clientMeta, ...(tag ? { [UPLOAD_BY_KEY]: tag } : {}) } } });
     }
 
-    const { owner, permlink, frontend_app, short, gated, allowlist, publicAt, deferEncode, originalFilename, duration, size, streamVod, replacesExisting } = authResult;
-
-    // Hard size cap, enforced for every upload regardless of auth method.
-    // For parallel/Concatenation uploads this fires on the final concat, whose
-    // Size is the sum of the already-uploaded parts.
-    if (size != null && size > config.maxUploadSize) {
-      console.warn(`Upload rejected: ${owner}/${permlink} size ${size} bytes exceeds cap ${config.maxUploadSize}`);
-      return res.json(tusdReject(413, {
-        error: `Video exceeds the maximum allowed size of ${Math.round(config.maxUploadSize / (1024 * 1024 * 1024))}GB`,
-      }));
-    }
+    const { owner, permlink, frontend_app, short, gated, allowlist, publicAt, deferEncode, originalFilename, duration, size, streamVod, replacesExisting, tokenMaxFileSize } = authResult;
 
     console.log(`Upload metadata - short flag: "${Upload?.MetaData?.short}" -> parsed as: ${short}`);
 
@@ -1007,6 +1140,12 @@ async function handleTusdHook(req: Request, res: Response) {
           frontend_app,
           short: String(short),
           originalFilename: originalFilename || '',
+          ...(tag ? { [UPLOAD_BY_KEY]: tag } : {}),
+          // A deferred length is only known when the upload ends, so a token's
+          // own (smaller) size limit is checked then, in post-finish.
+          ...(Upload?.SizeIsDeferred && tokenMaxFileSize && tokenMaxFileSize < config.maxUploadSize
+            ? { [MAX_SIZE_KEY]: String(tokenMaxFileSize) }
+            : {}),
         },
       },
     });
@@ -1036,6 +1175,17 @@ async function handleTusdHook(req: Request, res: Response) {
         return;
       }
       const meta = Upload?.MetaData || {};
+      const limit = Number(meta[MAX_SIZE_KEY]);
+      if (limit > 0 && Number(Upload?.Size) > limit) {
+        // A deferred-length upload that ended up larger than its token allows.
+        console.warn(`post-finish: ${meta.owner}/${meta.permlink} is ${Upload?.Size} bytes, over its token limit of ${limit}; not processed`);
+        try { unlinkSync(filePath); } catch { /* already gone */ }
+        if (typeof meta.permlink === 'string' && meta.permlink) {
+          database.updateVideoStatus(meta.permlink, 'failed', { encodingProgress: 0 })
+            .catch((err: Error) => console.error('post-finish: could not mark the oversize upload failed:', err));
+        }
+        return;
+      }
       setImmediate(() => {
         processUploadAsync(filePath, meta, Upload?.Size || null, database, config)
           .catch((err: Error) => console.error('post-finish async error:', err));
@@ -1254,16 +1404,21 @@ const uploadPath = path.resolve(config.uploadDir);
 app.get('/health', (req: Request, res: Response) => {
   // Load signals for the frontend's least-busy endpoint selection.
   let freeDiskPct: number | null = null;
+  // False while new uploads are refused for lack of space (UPLOAD_MIN_FREE_DISK_GB),
+  // so a frontend picking a server can pass this one over.
+  let acceptingUploads = true;
   try {
     const st = statfsSync(config.uploadDir);
     const blocks = Number(st.blocks);
     if (blocks > 0) freeDiskPct = Math.round((Number(st.bavail) / blocks) * 100);
+    if (config.minFreeDiskBytes > 0 && Number(st.bavail) * Number(st.bsize) < config.minFreeDiskBytes) acceptingUploads = false;
   } catch { /* statfs unsupported — leave null */ }
   res.json({
     status: 'ok',
     service: '3speak-video-upload',
     activeUploads,
     freeDiskPct,
+    acceptingUploads,
   });
 });
 
@@ -2880,6 +3035,12 @@ async function start() {
     // Start cleanup service
     if (config.cleanupEnabled) {
       cleanupService.start(config.cleanupIntervalHours);
+      // Unfinished tus uploads that stopped moving (UPLOAD_STALE_HOURS).
+      if (config.uploadStaleHours > 0) {
+        console.log(`Stale upload sweep: every ${STALE_UPLOAD_SWEEP_MS / 60000} min, uploads idle for ${config.uploadStaleHours}h`);
+        sweepStaleTusUploads();
+        setInterval(() => sweepStaleTusUploads(), STALE_UPLOAD_SWEEP_MS).unref?.();
+      }
     } else {
       console.log('Cleanup service disabled');
     }

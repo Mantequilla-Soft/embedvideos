@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
-import { existsSync, writeFileSync, mkdtempSync, symlinkSync } from 'fs';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { existsSync, writeFileSync, mkdtempSync, symlinkSync, unlinkSync } from 'fs';
 import path from 'path';
 import http from 'http';
 import os from 'os';
@@ -17,6 +17,7 @@ vi.mock('../../src/utils/ipfs', () => ({
 import * as ipfs from '../../src/utils/ipfs';
 import { api, hooks, loadApp, makeApiKey } from '../helpers/app';
 import { makeToken, uid, insertVideo, insertUser, waitFor } from './fixtures';
+import { uploadTag } from '../../src/utils/uploadStore';
 
 const pinFile = vi.mocked(ipfs.pinFile);
 const announceDHT = vi.mocked(ipfs.announceDHT);
@@ -48,12 +49,20 @@ function preCreate(opts: {
   meta?: Record<string, string>;
   size?: number | null;
   partial?: boolean;
+  final?: boolean;
+  deferred?: boolean;
 }) {
   return hooks().then((r) =>
     r.post('/tusd-hooks').send({
       Type: 'pre-create',
       Event: {
-        Upload: { Size: opts.size ?? 1000, IsPartial: !!opts.partial, MetaData: opts.meta ?? {} },
+        Upload: {
+          Size: opts.deferred ? 0 : (opts.size ?? 1000),
+          SizeIsDeferred: !!opts.deferred,
+          IsPartial: !!opts.partial,
+          IsFinal: !!opts.final,
+          MetaData: opts.meta ?? {},
+        },
         HTTPRequest: { Header: opts.headers ?? {} },
       },
     })
@@ -149,6 +158,7 @@ describe('pre-create', () => {
       frontend_app: '3speak-tv',
       short: 'true',
       originalFilename: 'clip.mp4',
+      upload_by: 'owner:carol',
     });
 
     const v = await database.getVideo(permlink);
@@ -202,8 +212,9 @@ describe('pre-create', () => {
   it('lets partial (parallel chunk) uploads through without a row and without burning the token', async () => {
     const permlink = uid('part');
     const token = makeToken({ owner: 'dave', permlink });
-    const part = await preCreate({ headers: { Authorization: [`Bearer ${token}`] }, partial: true });
-    expect(part.body).toEqual({});
+    const part = await preCreate({ headers: { Authorization: [`Bearer ${token}`] }, partial: true, meta: { filetype: 'video/mp4', upload_by: 'owner:someone' } });
+    // Only the uploader tag is added (one the client sent is replaced).
+    expect(part.body).toEqual({ ChangeFileInfo: { MetaData: { filetype: 'video/mp4', upload_by: 'owner:dave' } } });
     expect(await database.getVideo(permlink)).toBeNull();
 
     const final = await preCreate({ headers: { Authorization: [`Bearer ${token}`] } });
@@ -354,6 +365,196 @@ describe('pre-create', () => {
     } finally {
       config.uploadLimits.publishCheckEnabled = false;
     }
+  });
+});
+
+describe('upload storage guards', () => {
+  const uploadDir = () => process.env.UPLOAD_DIR!;
+  const written: string[] = [];
+  /** An unfinished tus upload on disk: 10 of 100 bytes, tagged `by`. */
+  function openUpload(by: string) {
+    const id = uid('open');
+    writeFileSync(path.join(uploadDir(), id), Buffer.alloc(10));
+    writeFileSync(path.join(uploadDir(), `${id}.info`), JSON.stringify({ ID: id, Size: 100, MetaData: { upload_by: by }, IsPartial: true }));
+    written.push(id, `${id}.info`);
+    return id;
+  }
+  const dropUpload = (id: string) => {
+    for (const f of [id, `${id}.info`]) try { unlinkSync(path.join(uploadDir(), f)); } catch { /* gone */ }
+  };
+  let savedCap: number;
+  let savedFree: number;
+  beforeEach(() => {
+    savedCap = config.maxUnfinishedUploadsPerUser;
+    savedFree = config.minFreeDiskBytes;
+  });
+  afterEach(() => {
+    config.maxUnfinishedUploadsPerUser = savedCap;
+    config.minFreeDiskBytes = savedFree;
+    while (written.length) try { unlinkSync(path.join(uploadDir(), written.pop()!)); } catch { /* gone */ }
+  });
+
+  it('refuses a new upload with 507 while the volume is short of space, leaving the token usable', async () => {
+    const permlink = uid('full');
+    const token = makeToken({ owner: 'dave', permlink });
+    config.minFreeDiskBytes = Number.MAX_SAFE_INTEGER;
+    for (const partial of [false, true]) {
+      const res = await preCreate({ headers: { Authorization: [`Bearer ${token}`] }, partial });
+      expect(res.body.RejectUpload).toBe(true);
+      expect(res.body.HTTPResponse.StatusCode).toBe(507);
+      expect(JSON.parse(res.body.HTTPResponse.Body)).toMatchObject({ code: 'insufficient_storage' });
+      expect(res.body.HTTPResponse.Header['Retry-After']).toBe('900');
+    }
+    expect(await database.getVideo(permlink)).toBeNull();
+
+    config.minFreeDiskBytes = 1;
+    const ok = await preCreate({ headers: { Authorization: [`Bearer ${token}`] } });
+    expect(ok.body.RejectUpload).toBeUndefined();
+    expect(await database.getVideo(permlink)).not.toBeNull();
+  });
+
+  it('counts the declared size against the free space', async () => {
+    const { freeDiskBytes } = await import('../../src/utils/uploadStore');
+    const free = (await freeDiskBytes(uploadDir()))!;
+    config.minFreeDiskBytes = Math.max(1, free - 50 * 1024 * 1024);
+    const big = await preCreate({ headers: { 'X-Api-Key': [apiKey] }, meta: { owner: 'carol', permlink: uid('big') }, size: 90 * 1024 * 1024 });
+    expect(big.body.HTTPResponse.StatusCode).toBe(507);
+    const small = await preCreate({ headers: { 'X-Api-Key': [apiKey] }, meta: { owner: 'carol', permlink: uid('small') }, size: 1000 });
+    expect(small.body.RejectUpload).toBeUndefined();
+  });
+
+  it('refuses an oversize upload or part before the token is used', async () => {
+    const permlink = uid('over');
+    const token = makeToken({ owner: 'dave', permlink });
+    for (const partial of [false, true]) {
+      const res = await preCreate({ headers: { Authorization: [`Bearer ${token}`] }, size: config.maxUploadSize + 1, partial });
+      expect(res.body.HTTPResponse.StatusCode).toBe(413);
+    }
+    expect((await preCreate({ headers: { Authorization: [`Bearer ${token}`] } })).body.RejectUpload).toBeUndefined();
+  });
+
+  it('caps unfinished uploads per uploader, leaving the token usable', async () => {
+    config.maxUnfinishedUploadsPerUser = 2;
+    const who = uid('cap');
+    const first = openUpload(`owner:${who}`);
+    openUpload(`owner:${who}`);
+    openUpload(`owner:${uid('other')}`);
+    const permlink = uid('capped');
+    const token = makeToken({ owner: who, permlink });
+
+    for (const partial of [false, true]) {
+      const res = await preCreate({ headers: { Authorization: [`Bearer ${token}`] }, partial });
+      expect(res.body.RejectUpload).toBe(true);
+      expect(res.body.HTTPResponse.StatusCode).toBe(429);
+      expect(JSON.parse(res.body.HTTPResponse.Body)).toMatchObject({ code: 'too_many_unfinished_uploads', limit: 2 });
+    }
+    expect(await database.getVideo(permlink)).toBeNull();
+    // An API-key whole upload in that name counts against the same allowance.
+    const viaKey = await preCreate({ headers: { 'X-Api-Key': [apiKey] }, meta: { owner: who, permlink: uid('k') } });
+    expect(viaKey.body.HTTPResponse.StatusCode).toBe(429);
+    // The final upload joins parts already uploaded: never refused by the cap.
+    const final = await preCreate({ headers: { Authorization: [`Bearer ${token}`] }, final: true });
+    expect(final.body.RejectUpload).toBeUndefined();
+
+    dropUpload(first);
+    const again = makeToken({ owner: who, permlink: uid('again') });
+    expect((await preCreate({ headers: { Authorization: [`Bearer ${again}`] } })).body.RejectUpload).toBeUndefined();
+  });
+
+  it('does not count finished or long-idle uploads', async () => {
+    config.maxUnfinishedUploadsPerUser = 1;
+    const who = uid('idle');
+    const done = uid('done');
+    writeFileSync(path.join(uploadDir(), done), Buffer.alloc(100));
+    writeFileSync(path.join(uploadDir(), `${done}.info`), JSON.stringify({ ID: done, Size: 100, MetaData: { upload_by: `owner:${who}` } }));
+    written.push(done, `${done}.info`);
+    const idle = openUpload(`owner:${who}`);
+    const old = new Date(Date.now() - (config.uploadStaleHours + 1) * 3600_000);
+    const { utimesSync } = await import('fs');
+    utimesSync(path.join(uploadDir(), idle), old, old);
+    utimesSync(path.join(uploadDir(), `${idle}.info`), old, old);
+    const res = await preCreate({ headers: { Authorization: [`Bearer ${makeToken({ owner: who, permlink: uid('n') })}`] } });
+    expect(res.body.RejectUpload).toBeUndefined();
+  });
+
+  it('counts API-key parts by client address, not by the owner they claim', async () => {
+    config.maxUnfinishedUploadsPerUser = 1;
+    const victim = uid('victim');
+    const busyIp = { 'X-Real-IP': ['198.51.100.7'] };
+    openUpload(uploadTag(null, false, true, { 'X-Real-IP': '198.51.100.7' })!);
+
+    const fromBusy = await preCreate({ headers: { 'X-Api-Key': [apiKey], ...busyIp }, meta: { owner: victim }, partial: true });
+    expect(fromBusy.body.HTTPResponse.StatusCode).toBe(429);
+
+    const fromOther = await preCreate({ headers: { 'X-Api-Key': [apiKey], 'X-Real-IP': ['198.51.100.8'] }, meta: { owner: victim }, partial: true });
+    expect(fromOther.body.RejectUpload).toBeUndefined();
+    expect(fromOther.body.ChangeFileInfo.MetaData.upload_by).toMatch(/^ip:[0-9a-f]{24}$/);
+    // The claimed owner's own allowance is untouched.
+    const own = await preCreate({ headers: { Authorization: [`Bearer ${makeToken({ owner: victim, permlink: uid('v') })}`] } });
+    expect(own.body.RejectUpload).toBeUndefined();
+  });
+
+  it('counts open chunked sessions too', async () => {
+    config.maxUnfinishedUploadsPerUser = 1;
+    const { mod } = await loadApp();
+    const who = uid('chunky');
+    mod.chunkSessions.set(`test-${who}`, { owner: who, finished: false });
+    try {
+      const res = await preCreate({ headers: { Authorization: [`Bearer ${makeToken({ owner: who, permlink: uid('c') })}`] } });
+      expect(res.body.HTTPResponse.StatusCode).toBe(429);
+    } finally {
+      mod.chunkSessions.delete(`test-${who}`);
+    }
+  });
+
+  it('applies no cap when switched off', async () => {
+    config.maxUnfinishedUploadsPerUser = 0;
+    const who = uid('nocap');
+    openUpload(`owner:${who}`);
+    openUpload(`owner:${who}`);
+    const res = await preCreate({ headers: { Authorization: [`Bearer ${makeToken({ owner: who, permlink: uid('n') })}`] } });
+    expect(res.body.RejectUpload).toBeUndefined();
+  });
+});
+
+describe('deferred-length uploads and the token\'s size limit', () => {
+  it('records the token\'s limit on a deferred-length upload only', async () => {
+    const deferred = await preCreate({
+      headers: { Authorization: [`Bearer ${makeToken({ owner: 'dave', permlink: uid('d'), maxFileSize: 100 })}`] }, deferred: true,
+    });
+    expect(deferred.body.ChangeFileInfo.MetaData.max_size).toBe('100');
+    // Its row carries no size yet.
+    expect((await database.getVideo(deferred.body.ChangeFileInfo.MetaData.permlink)).size).toBeNull();
+
+    const declared = await preCreate({
+      headers: { Authorization: [`Bearer ${makeToken({ owner: 'dave', permlink: uid('d'), maxFileSize: 2000 })}`] }, size: 1000,
+    });
+    expect(declared.body.ChangeFileInfo.MetaData).not.toHaveProperty('max_size');
+
+    const noLimit = await preCreate({ headers: { Authorization: [`Bearer ${makeToken({ owner: 'dave', permlink: uid('d') })}`] }, deferred: true });
+    expect(noLimit.body.ChangeFileInfo.MetaData).not.toHaveProperty('max_size');
+    const viaKey = await preCreate({ headers: { 'X-Api-Key': [apiKey] }, meta: { owner: 'carol', permlink: uid('d'), max_size: '1' }, deferred: true });
+    expect(viaKey.body.ChangeFileInfo.MetaData).not.toHaveProperty('max_size');
+  });
+
+  it('refuses a part larger than the token allows for the whole file', async () => {
+    const res = await preCreate({ headers: { Authorization: [`Bearer ${makeToken({ owner: 'dave', maxFileSize: 100 })}`] }, size: 101, partial: true });
+    expect(res.body.HTTPResponse.StatusCode).toBe(413);
+  });
+
+  it('does not process a finished upload over its token\'s limit', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const over = await insertVideo(database, { owner: 'alice' });
+    const file = tempFile();
+    await postFinish({ Size: 150, Storage: { Path: file }, MetaData: { permlink: over.permlink, owner: 'alice', max_size: '100' } });
+    await waitFor(async () => (await database.getVideo(over.permlink)).status === 'failed');
+    expect(existsSync(file)).toBe(false);
+    expect(pinFile).not.toHaveBeenCalled();
+    warn.mockRestore();
+
+    const within = await insertVideo(database, { owner: 'alice' });
+    await postFinish({ Size: 100, Storage: { Path: tempFile() }, MetaData: { permlink: within.permlink, owner: 'alice', max_size: '100' } });
+    expect(await waitFor(() => database.getJob('alice', within.permlink))).toMatchObject({ fileSize: 100 });
   });
 });
 

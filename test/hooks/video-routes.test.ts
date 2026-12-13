@@ -48,6 +48,17 @@ describe('GET / and /health', () => {
     expect(res.body).toMatchObject({ status: 'ok', service: '3speak-video-upload', activeUploads: 0 });
     expect(res.body.freeDiskPct).toBeGreaterThanOrEqual(0);
     expect(res.body.freeDiskPct).toBeLessThanOrEqual(100);
+    expect(res.body.acceptingUploads).toBe(true);
+  });
+
+  it('says it is not accepting uploads while the upload volume is short of space', async () => {
+    const saved = config.minFreeDiskBytes;
+    config.minFreeDiskBytes = Number.MAX_SAFE_INTEGER;
+    try {
+      expect((await (await api()).get('/health')).body.acceptingUploads).toBe(false);
+    } finally {
+      config.minFreeDiskBytes = saved;
+    }
   });
 
   it('leaves freeDiskPct null when the upload dir cannot be stat\'ed', async () => {
