@@ -533,11 +533,15 @@ when the count cannot be read (uploads are not blocked then).
 | `GET /api/v0/encoders/community` | public | Community encoders with `enabled`, `banned`, `lastSeenAt`, `commit`, `behindBy` and `alive` (polled in the last 5 minutes) |
 | `POST /webhook` | `WEBHOOK_API_KEY` or per-job token | Encoder result: `{owner, permlink, status: "complete" \| "failed", manifest_cid, ...}` |
 | `POST /webhook/progress` | `WEBHOOK_API_KEY` or per-job token | `{owner, permlink, progress, stage?}` |
-| `POST /api/v0/gateway/updateNode`, `/myJob`, `/heartbeat` | JWS signed by the encoder's DID | Community encoder registration, job pull and heartbeat |
+| `POST /api/v0/gateway/updateNode`, `/myJob`, `/heartbeat` | JWS signed by the encoder's DID | Community encoder registration, job pull and heartbeat. A newly registered encoder starts disabled (`pendingApproval: true`) and `/myJob` answers 403 `pending_approval` until an admin enables it |
 | `POST /tusd-hooks` | loopback only | tusd hook receiver, not for clients |
 
 Managed encoders receive jobs at `POST {encoder.url}/encode`. Encoder setup lives in
 [3speakencoder](https://github.com/Mantequilla-Soft/3speakencoder).
+
+A community encoder registers itself with `updateNode`, but gets no jobs until an admin
+enables it (admin panel, or `PATCH /admin/encoders/:name` with `{"enabled": true}`). A
+re-registration never changes `enabled`, `banned` or the tier an admin set.
 
 ### Admin
 

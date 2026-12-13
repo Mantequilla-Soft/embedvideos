@@ -1673,7 +1673,12 @@ app.post('/api/v0/gateway/updateNode', async (req: Request, res: Response) => {
       commitHash,
     }, version);
 
-    console.log(`Community encoder registered: ${encoder.name} (${did})${hiveAccount ? ` [hive: ${hiveAccount}]` : ''}`);
+    // A node registering for the first time starts disabled, pending an admin.
+    const pendingApproval = encoder.pendingApproval === true && !encoder.enabled;
+    console.log(
+      `Community encoder registered: ${encoder.name} (${did})${hiveAccount ? ` [hive: ${hiveAccount}]` : ''}` +
+      `${pendingApproval ? ' - awaiting approval in the admin panel' : ''}`
+    );
     res.json({
       success: true,
       encoder: {
@@ -1682,6 +1687,7 @@ app.post('/api/v0/gateway/updateNode', async (req: Request, res: Response) => {
         tier: encoder.tier,
         access: encoder.access,
         enabled: encoder.enabled,
+        pendingApproval,
       },
     });
   } catch (error) {
@@ -1703,6 +1709,9 @@ app.post('/api/v0/gateway/myJob', async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Encoder not registered' });
     }
     if (!encoder.enabled || encoder.banned) {
+      if (encoder.pendingApproval === true && !encoder.banned) {
+        return res.status(403).json({ error: 'Encoder is awaiting approval by an administrator', code: 'pending_approval' });
+      }
       return res.status(403).json({ error: 'Encoder is disabled or banned' });
     }
 
@@ -2779,6 +2788,8 @@ app.patch('/admin/encoders/:name', requireAdminAuth, async (req: Request, res: R
         return res.status(400).json({ error: 'enabled must be a boolean' });
       }
       updates.enabled = enabled;
+      // Enabling a self-registered community encoder is its approval.
+      if (enabled && encoder.pendingApproval) updates.pendingApproval = false;
     }
     if (access !== undefined) {
       const validAccess = ['managed', 'community'];

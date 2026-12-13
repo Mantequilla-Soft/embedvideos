@@ -45,7 +45,7 @@ After IPFS pinning completes, the `JobDispatcher` (polling every 30s) picks up t
 
 **Managed encoders (push):** The dispatcher calls `POST {encoder.url}/encode` directly with the IPFS CID. These encoders must be reachable from this server.
 
-**Community encoders (pull):** They poll `POST /api/v0/gateway/myJob` on their own schedule. Auth is JWS signature (DID-based, via `src/utils/jws.ts`). Community encoders only receive free, non-short jobs (`premium=false, short=false`). They never get push-dispatched.
+**Community encoders (pull):** They poll `POST /api/v0/gateway/myJob` on their own schedule. Auth is JWS signature (DID-based, via `src/utils/jws.ts`). Community encoders only receive free, non-short jobs (`premium=false, short=false`). They never get push-dispatched. Registration (`updateNode`) is open, but a new node is inserted with `enabled: false, pendingApproval: true` and `myJob` answers 403 `pending_approval` until an admin enables it (`PATCH /admin/encoders/:name {enabled: true}`, which also sets `pendingApproval: false`). Both are `$setOnInsert`, so re-registering changes nothing an admin decided, and nodes registered before approvals existed (no `pendingApproval` field) keep their `enabled` as it was.
 
 ### Encoder tier system
 

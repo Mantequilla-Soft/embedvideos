@@ -272,6 +272,13 @@ export interface Encoder {
   versionReportedAt?: Date;
   lastSeenAt?: Date;
   banned?: boolean;
+  /**
+   * A community encoder that registered itself and has not been enabled by an
+   * admin yet. It starts with `enabled: false` and gets no jobs until then;
+   * enabling it through the admin API clears this. Encoders registered before
+   * this field existed do not have it and keep their `enabled` as it was.
+   */
+  pendingApproval?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -1065,7 +1072,10 @@ export class Database {
           did,
           url: '',
           apiKey: '',
-          enabled: true,
+          // A new node gets no jobs until an admin enables it. Only set on
+          // insert, so a re-registration never changes what an admin decided.
+          enabled: false,
+          pendingApproval: true,
           access: 'community' as EncoderAccess,
           tier: 'lite' as EncoderTier,
           banned: false,

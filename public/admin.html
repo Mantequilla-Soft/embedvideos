@@ -597,6 +597,8 @@
             : `<span style="font-family:monospace;font-size:11px;">${escapeHtml(enc.url)}</span>`;
           const versionCol = versionCell(enc, isCommunity);
           const bannedBadge = enc.banned ? ' <span style="background:#e74c3c;color:white;padding:2px 6px;border-radius:10px;font-size:10px;">banned</span>' : '';
+          // A community encoder that registered itself gets no jobs until it is enabled here.
+          const pending = isCommunity && enc.pendingApproval === true && !enc.enabled;
           // Use data attributes for encoder name to avoid inline JS injection
           const nameAttr = encodeURIComponent(enc.name);
 
@@ -607,7 +609,7 @@
             <td><span class="status-badge" style="${tierStyle}">${escapeHtml(tier)}</span></td>
             <td>
               <span class="status-badge ${enc.enabled ? 'status-active' : 'status-inactive'}">
-                ${enc.enabled ? 'Enabled' : 'Disabled'}
+                ${enc.enabled ? 'Enabled' : (pending ? 'Awaiting approval' : 'Disabled')}
               </span>
             </td>
             <td>${infoCol}</td>
@@ -616,7 +618,7 @@
               <button type="button" class="btn btn-small" data-action="edit" data-name="${nameAttr}">Edit</button>
               ${enc.enabled
                 ? `<button type="button" class="btn btn-small btn-danger" data-action="toggle" data-name="${nameAttr}" data-enabled="false">Disable</button>`
-                : `<button type="button" class="btn btn-small btn-success" data-action="toggle" data-name="${nameAttr}" data-enabled="true">Enable</button>`
+                : `<button type="button" class="btn btn-small btn-success" data-action="toggle" data-name="${nameAttr}" data-enabled="true">${pending ? 'Approve' : 'Enable'}</button>`
               }
               ${isCommunity
                 ? (enc.banned
