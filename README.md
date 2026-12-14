@@ -34,7 +34,7 @@ queue.
 
 - [How it works](#how-it-works)
 - [Use it in your app](#use-it-in-your-app): [token](#1-get-an-upload-token-server-side) · [upload](#2-upload-from-the-browser) · [poll](#3-track-progress) · [embed](#4-embed-the-video) · [link the post](#5-link-the-hive-post-optional)
-- [Quick start](#quick-start) (run your own instance)
+- [Quick start](#quick-start) (run your own instance) · [auto-deploy](deploy/README.md)
 - [Configuration](#configuration)
 - [Reference](#reference): [auth](#authentication) · [uploads](#uploads) · [videos](#videos) · [upload limits](#daily-upload-limits) · [service](#service-and-encoders) · [admin](#admin)
 - [Development and tests](#development-and-tests)
@@ -224,6 +224,10 @@ else to launch. Then:
 
 Put a reverse proxy with TLS in front for production; the app trusts `X-Forwarded-*`
 headers (`trust proxy` is on) and builds `upload_url` from them.
+
+To have a box deploy every merge to `master` by itself (after CI passed and never
+during an upload), run `sudo deploy/install-autodeploy.sh` in its checkout; see
+[deploy/README.md](deploy/README.md).
 
 ## Configuration
 
@@ -565,7 +569,9 @@ Tests run against a real MongoDB from `mongodb-memory-server`, with IPFS, tusd, 
 the gate and webhooks stubbed per test. `src/index.ts` only connects and listens when run
 directly, so tests import the app and drive it with supertest. CI
 ([tests.yml](.github/workflows/tests.yml)) runs `tsc --noEmit` and the coverage suite on
-Node 22 for every pull request and every push to `master`.
+Node 22 for every pull request and every push to `master`, plus the deploy scripts'
+sandbox tests and `shellcheck`. Its `ci-ok` job passes when all of that did; the
+auto-deployer waits for it.
 
 The `scripts/test-*.ts` files are older standalone checks that need no MongoDB; run one
 with `npx ts-node --transpile-only scripts/test-upload-limits.ts`.
@@ -601,6 +607,7 @@ with `npx ts-node --transpile-only scripts/test-upload-limits.ts`.
 │   ├── demo.html             # upload demo
 │   └── admin.html            # admin panel
 ├── scripts/                  # install-tusd.sh, maintenance and standalone checks
+├── deploy/                   # auto-deploy from GitHub: deployer, installer, units, tests
 ├── test/                     # Vitest suites (admin, db, dispatcher, hooks, unit, uploads)
 ├── ENCODERS.md               # ENCODERS seed format
 ├── CLAUDE.md                 # architecture and design notes

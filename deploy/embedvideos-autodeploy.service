@@ -1,0 +1,13 @@
+[Unit]
+Description=Auto-deploy the embed upload service from GitHub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/embedvideos-autodeploy
+ExecStart=/usr/local/sbin/embedvideos-autodeploy
+StateDirectory=embedvideos-autodeploy
+# Room for npm ci, the build, the wait for an upload that started meanwhile
+# (RESTART_WAIT_MAX_MIN) and a rollback.
+TimeoutStartSec=45min
