@@ -2099,13 +2099,16 @@ async function applyLegacyReplacement(incoming: any): Promise<void> {
 
   const revive = REVIVABLE_LEGACY_STATUSES.has(target.status);
   const newVideoV2 = legacyVideoV2(incoming.manifest_cid);
+  // This same replacement already moved the media, but its upload was never
+  // marked applied (the second write failed): keep what the first run recorded.
+  const replay = target.replacedByPermlink === incoming.permlink && target.video_v2 === newVideoV2;
   await database.updateLegacyVideoMedia(target.permlink, {
     video_v2: newVideoV2,
     ipfs: incoming.manifest_cid,
     ...(revive ? { status: 'published' } : {}),
     // Reversible and auditable: what it pointed at, and what state it was in.
-    previousVideoV2: target.video_v2 ?? null,
-    previousStatus: target.status,
+    previousVideoV2: (replay ? target.previousVideoV2 : target.video_v2) ?? null,
+    previousStatus: replay ? target.previousStatus : target.status,
     replacedByPermlink: incoming.permlink,
     mediaUpdatedAt: new Date(),
     // File-describing fields only. Title, tags, beneficiaries, views, created
@@ -2153,9 +2156,12 @@ async function applyPendingReplacement(newPermlink: string): Promise<void> {
     return;
   }
 
+  // Already on this file (a retry after the second write below failed): keep the
+  // previous manifest the first run recorded.
+  const fileChanged = target.manifest_cid !== incoming.manifest_cid;
   await database.updateVideoStatus(target.permlink, 'published', {
     manifest_cid: incoming.manifest_cid,
-    previousManifestCid: target.manifest_cid ?? null,
+    previousManifestCid: (fileChanged ? target.manifest_cid : target.previousManifestCid) ?? null,
     mediaUpdatedAt: new Date(),
     encodingProgress: 100,
     // Carry across the properties that describe the FILE. Everything else —
@@ -2164,7 +2170,7 @@ async function applyPendingReplacement(newPermlink: string): Promise<void> {
     duration: incoming.duration ?? target.duration,
     size: incoming.size ?? target.size,
     originalFilename: incoming.originalFilename ?? target.originalFilename,
-  } as any, { fileChanged: target.manifest_cid !== incoming.manifest_cid });
+  } as any, { fileChanged });
 
   await database.updateVideoStatus(newPermlink, incoming.status, {
     replacementApplied: true,
