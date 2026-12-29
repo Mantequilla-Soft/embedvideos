@@ -230,6 +230,79 @@ describe('POST /webhook complete', () => {
     expect(await database.getLegacyVideo(legacyPermlink)).toMatchObject({ status: 'scheduled', video_v2: 'ipfs://QmSched/manifest.m3u8', previousVideoV2: null });
   });
 
+  // What snapie-migrator writes once a video's file is in S3.
+  const s3Copy = (cid: string) => ({
+    storage_state: 'hot', s3_url: `https://cdn.test/bucket/${cid}/manifest.m3u8`, s3_car_url: `https://s3.test/bucket/car/${cid}.car`,
+    s3_bytes: 10, s3_files: 2, s3_migrated_at: new Date(), s3_migrated_by: 'service:hotnode',
+  });
+  const s3Keys = Object.keys(s3Copy('x'));
+  const s3FieldsOn = (doc: any) => s3Keys.filter((k) => k in doc);
+
+  it.each([
+    ['a new file: the old file\'s S3 copy fields go', 'QmNew', 0],
+    ['the same file: they stay', 'QmOld', 7],
+  ])('replacing an embed video with %s', async (_name, cid, left) => {
+    const original = await insertVideo(database, { owner: 'rita', status: 'published', manifest_cid: 'QmOld', views: 42, ...s3Copy('QmOld') } as any);
+    const carrier = await insertVideo(database, { owner: 'rita', status: 'processing', replacesPermlink: original.permlink, replacesLegacy: false, replacementApplied: false });
+    await hook({ owner: 'rita', permlink: carrier.permlink, status: 'complete', manifest_cid: cid });
+    const o = await database.getVideo(original.permlink);
+    expect(o).toMatchObject({ manifest_cid: cid, previousManifestCid: cid === 'QmOld' ? null : 'QmOld', views: 42 });
+    expect(s3FieldsOn(o)).toHaveLength(left);
+  });
+
+  it.each([
+    ['a new file: the old file\'s S3 copy fields go', 'QmNew', 0],
+    ['the same file: they stay', 'QmOld', 7],
+  ])('replacing a legacy video with %s', async (_name, cid, left) => {
+    const permlink = uid('legacy');
+    await database.db.collection('videos').insertOne({ permlink, owner: 'rita', status: 'published', video_v2: 'ipfs://QmOld/manifest.m3u8', title: 'Old talk', ...s3Copy('QmOld') });
+    const carrier = await insertVideo(database, { owner: 'rita', status: 'processing', replacesPermlink: permlink, replacesLegacy: true, replacementApplied: false });
+    await hook({ owner: 'rita', permlink: carrier.permlink, status: 'complete', manifest_cid: cid });
+    const o = await database.getLegacyVideo(permlink);
+    expect(o).toMatchObject({ video_v2: `ipfs://${cid}/manifest.m3u8`, previousVideoV2: 'ipfs://QmOld/manifest.m3u8', title: 'Old talk' });
+    expect(s3FieldsOn(o)).toHaveLength(left);
+  });
+
+  it('a replacement applied twice keeps the original\'s previous file and status', async () => {
+    const { mod } = await loadApp();
+    const legacyPermlink = uid('legacy');
+    await database.db.collection('videos').insertOne({ permlink: legacyPermlink, owner: 'rita', status: 'deleted', video_v2: 'ipfs://QmOld/manifest.m3u8' });
+    const original = await insertVideo(database, { owner: 'rita', status: 'published', manifest_cid: 'QmOld' });
+    const carriers = [
+      await insertVideo(database, { owner: 'rita', status: 'published', manifest_cid: 'QmNew', replacesPermlink: original.permlink, replacesLegacy: false, replacementApplied: false }),
+      await insertVideo(database, { owner: 'rita', status: 'published', manifest_cid: 'QmNew', replacesPermlink: legacyPermlink, replacesLegacy: true, replacementApplied: false }),
+    ];
+    for (let run = 0; run < 2; run++) {
+      // As if marking the upload applied had failed.
+      for (const c of carriers) await database.updateVideoStatus(c.permlink, 'published', { replacementApplied: false });
+      await mod.sweepReplacements();
+      expect(await database.getVideo(original.permlink)).toMatchObject({ manifest_cid: 'QmNew', previousManifestCid: 'QmOld' });
+      expect(await database.getLegacyVideo(legacyPermlink)).toMatchObject({
+        status: 'published', video_v2: 'ipfs://QmNew/manifest.m3u8', previousVideoV2: 'ipfs://QmOld/manifest.m3u8', previousStatus: 'deleted',
+      });
+      for (const c of carriers) expect((await database.getVideo(c.permlink)).replacementApplied).toBe(true);
+    }
+  });
+
+  it('a completion without a manifest keeps the S3 copy fields; the next file clears them', async () => {
+    const v = await insertVideo(database, { status: 'published', manifest_cid: 'QmOld', ...s3Copy('QmOld') } as any);
+    await hook({ owner: v.owner, permlink: v.permlink, status: 'complete', manifest_cid: null });
+    // The S3 link is then the only record of which file this was.
+    expect(s3FieldsOn(await database.getVideo(v.permlink))).toHaveLength(7);
+    await hook({ owner: v.owner, permlink: v.permlink, status: 'complete', manifest_cid: 'QmNew' });
+    expect(s3FieldsOn(await database.getVideo(v.permlink))).toEqual([]);
+  });
+
+  it('a repeated completion drops the S3 copy fields only when the manifest changed', async () => {
+    const v = await insertVideo(database, { status: 'published', manifest_cid: 'QmOld', ...s3Copy('QmOld') } as any);
+    await hook({ owner: v.owner, permlink: v.permlink, status: 'complete', manifest_cid: 'QmOld' });
+    expect(s3FieldsOn(await database.getVideo(v.permlink))).toHaveLength(7);
+    await hook({ owner: v.owner, permlink: v.permlink, status: 'complete', manifest_cid: 'QmNew' });
+    const o = await database.getVideo(v.permlink);
+    expect(o.manifest_cid).toBe('QmNew');
+    expect(s3FieldsOn(o)).toEqual([]);
+  });
+
   it('answers 200 even when applying the replacement throws', async () => {
     const carrier = await insertVideo(database, { status: 'processing', replacesPermlink: 'whatever', replacesLegacy: true });
     const spy = vi.spyOn(database, 'getLegacyVideo').mockRejectedValueOnce(new Error('legacy db down'));
