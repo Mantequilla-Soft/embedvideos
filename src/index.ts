@@ -1469,11 +1469,13 @@ app.post('/webhook', async (req: Request, res: Response) => {
     console.log(`Webhook received: ${owner}/${permlink} - Status: ${status}`);
 
     if (status === 'complete') {
-      // Update video with manifest_cid and mark as published
+      // Update video with manifest_cid and mark as published. A repeated
+      // completion can carry a different manifest than the one already copied to S3.
+      const before = manifest_cid ? await database.getVideo(permlink) : null;
       await database.updateVideoStatus(permlink, 'published', {
         manifest_cid,
         encodingProgress: 100,
-      });
+      }, { fileChanged: !!before && before.manifest_cid !== manifest_cid });
 
       // Update job as completed
       await database.updateJobStatus(owner, permlink, 'completed', {
@@ -2096,8 +2098,9 @@ async function applyLegacyReplacement(incoming: any): Promise<void> {
   }
 
   const revive = REVIVABLE_LEGACY_STATUSES.has(target.status);
+  const newVideoV2 = legacyVideoV2(incoming.manifest_cid);
   await database.updateLegacyVideoMedia(target.permlink, {
-    video_v2: legacyVideoV2(incoming.manifest_cid),
+    video_v2: newVideoV2,
     ipfs: incoming.manifest_cid,
     ...(revive ? { status: 'published' } : {}),
     // Reversible and auditable: what it pointed at, and what state it was in.
@@ -2110,7 +2113,7 @@ async function applyLegacyReplacement(incoming: any): Promise<void> {
     duration: incoming.duration ?? target.duration,
     size: incoming.size ?? target.size,
     originalFilename: incoming.originalFilename ?? target.originalFilename,
-  });
+  }, { fileChanged: target.video_v2 !== newVideoV2 });
 
   await database.updateVideoStatus(incoming.permlink, incoming.status, {
     replacementApplied: true,
@@ -2121,7 +2124,7 @@ async function applyLegacyReplacement(incoming: any): Promise<void> {
 
   console.log(
     `Legacy media replaced for ${target.owner}/${target.permlink}: ` +
-    `${target.video_v2 || 'none'} -> ${legacyVideoV2(incoming.manifest_cid)} ` +
+    `${target.video_v2 || 'none'} -> ${newVideoV2} ` +
     `(via ${incoming.permlink}${revive ? `, status ${target.status} -> published` : ''})`
   );
 }
@@ -2161,7 +2164,7 @@ async function applyPendingReplacement(newPermlink: string): Promise<void> {
     duration: incoming.duration ?? target.duration,
     size: incoming.size ?? target.size,
     originalFilename: incoming.originalFilename ?? target.originalFilename,
-  } as any);
+  } as any, { fileChanged: target.manifest_cid !== incoming.manifest_cid });
 
   await database.updateVideoStatus(newPermlink, incoming.status, {
     replacementApplied: true,

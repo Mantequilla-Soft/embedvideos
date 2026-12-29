@@ -174,6 +174,18 @@ export interface VideoMetadata {
 }
 
 /**
+ * What snapie-migrator writes on a video (either collection) once its file has
+ * an S3 copy. They describe that one file: when the file changes they must go,
+ * or the migrator sees "already has an S3 copy" and never copies the new one.
+ * Removed, not nulled: its writes require `s3_url` not to exist.
+ */
+const S3_COPY_FIELDS = [
+  'storage_state', 's3_url', 's3_car_url', 's3_bytes', 's3_files', 's3_migrated_at', 's3_migrated_by',
+] as const;
+
+const UNSET_S3_COPY = { $unset: Object.fromEntries(S3_COPY_FIELDS.map((f) => [f, ''])) as Record<string, ''> };
+
+/**
  * A row in the pre-embed `videos` collection — the 2016-2023 back catalogue,
  * ~387k entries, still what the watch API serves for those permlinks.
  *
@@ -421,17 +433,22 @@ export class Database {
     return (await this.collection.countDocuments({ permlink }, { limit: 1 })) > 0;
   }
 
+  /** `fileChanged`: the update points the video at a different file, so its S3 copy fields are removed with it. */
   async updateVideoStatus(
     permlink: string,
     status: VideoStatus,
-    additionalData?: Partial<VideoMetadata>
+    additionalData?: Partial<VideoMetadata>,
+    { fileChanged = false }: { fileChanged?: boolean } = {}
   ): Promise<void> {
     if (!this.collection) {
       throw new Error('Database not connected');
     }
     await this.collection.updateOne(
       { permlink },
-      { $set: { status, updatedAt: new Date(), ...additionalData } }
+      {
+        $set: { status, updatedAt: new Date(), ...additionalData },
+        ...(fileChanged ? UNSET_S3_COPY : {}),
+      }
     );
   }
 
@@ -480,14 +497,23 @@ export class Database {
    * caller only passes ones that describe the FILE (plus the audit trail). The
    * legacy documents carry payout, beneficiary and curation state that belongs
    * to the legacy stack, and a broad update here would be a bad neighbour.
+   *
+   * `fileChanged` also removes the S3 copy fields, which describe the old file.
    */
-  async updateLegacyVideoMedia(permlink: string, fields: Partial<LegacyVideo>): Promise<void> {
+  async updateLegacyVideoMedia(
+    permlink: string,
+    fields: Partial<LegacyVideo>,
+    { fileChanged = false }: { fileChanged?: boolean } = {}
+  ): Promise<void> {
     if (!this.legacyCollection) {
       throw new Error('Database not connected');
     }
     await this.legacyCollection.updateOne(
       { permlink },
-      { $set: { ...fields, updatedAt: new Date() } as any }
+      {
+        $set: { ...fields, updatedAt: new Date() } as any,
+        ...(fileChanged ? UNSET_S3_COPY : {}),
+      }
     );
   }
 
